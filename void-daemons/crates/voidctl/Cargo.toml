@@ -1,0 +1,16 @@
+[package]
+name = "voidctl"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+void-config = { path = "../void-config" }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+sha2 = { workspace = true }
+
+[[bin]]
+name = "voidctl"
+path = "src/main.rs"
