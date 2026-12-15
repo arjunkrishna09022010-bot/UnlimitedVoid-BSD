@@ -1,0 +1,8 @@
+# src.conf(5) knobs for the UnlimitedVoid release build.
+# Keep this list SHORT: stock build, disable only what is provably
+# unneeded. Each knob below is a standard src.conf(5) entry, but the
+# resulting image must be boot-tested before trusting it.
+
+WITHOUT_PROFILE=y
+WITHOUT_DEBUG_FILES=y
+WITHOUT_TESTS=y

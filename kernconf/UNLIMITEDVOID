@@ -1,0 +1,41 @@
+# UnlimitedVoid BSD - Stage 1 kernel configuration.
+#
+# Strategy: build on stock GENERIC and change one thing at a time
+# (project operating rule). On FreeBSD 14.x, GENERIC already provides
+# most of what this OS depends on. Every line below must be checked
+# against /usr/src/sys/amd64/conf/GENERIC and /usr/src/sys/amd64/conf/NOTES
+# for YOUR point release before being trusted. Nothing here is verified yet.
+#
+# Install (build host):
+#   cp kernconf/UNLIMITEDVOID /usr/src/sys/amd64/conf/UNLIMITEDVOID
+#   cd /usr/src
+#   make buildkernel KERNCONF=UNLIMITEDVOID
+#   make installkernel KERNCONF=UNLIMITEDVOID
+
+include         GENERIC
+ident           UNLIMITEDVOID
+
+# --- dependencies of the OS (verify they are in GENERIC; do not assume) ---
+# ZFS                        (opensolaris)   - Stage 1: root pool, BEs
+# CAPABILITY_MODE/CAPABILITIES (Capsicum)    - Stage 7: broker helpers
+# MAC                        (framework)     - Stage 5: policy profiles
+# AUDIT                      (kernel audit)  - Stage 5: auditd support
+# HZ=1000                    (tick rate)     - high-resolution timing
+#
+# If any of the above turns out NOT to be in GENERIC for your point
+# release, uncomment the corresponding option here:
+# options         AUDIT
+# options         MAC
+# options         HZ=1000
+
+# --- deliberately kept OUT of the kernel (loadable modules instead) ---
+# vmm.ko      bhyve              (rc.conf: kld_list="vmm")     Stage 20/21
+# if_wg.ko    WireGuard          (rc.conf: kld_list="if_wg")   Stage 8
+# vimage.ko   VNET jail support  (kldload vimage)              Stage 6/8
+# linuxkpi    GPL drivers, separate modules only               Stage 11
+# nvidia      proprietary, user-installed package, never in image Stage 14
+#
+# Fallback if the vimage module proves unreliable for VNET jails on your
+# point release (rebuild required; changes the kernel, so treat as a
+# deliberate, reviewed step):
+# options         VIMAGE

@@ -1,0 +1,66 @@
+#!/bin/sh
+# UnlimitedVoid BSD - Stage 1 scripted ZFS-on-root install (TEST profile).
+# Invoked by rc.local on the test ISO:
+#   /usr/sbin/bsdinstall script /root/uv-install.script
+# Scope: single stripe pool 'zroot' on ONE disk, stock zfsboot dataset
+# layout, serial console for the test VM, test root password.
+# This is a TEST installer: the fixed password and the secure serial tty
+# must NOT survive into the production installer.
+
+set -eu
+
+# --- prerequisites --------------------------------------------------------
+: "${UV_INSTALL_DISK:=vtbd0}"     # QEMU virtio-blk disk name; override per host
+export UV_INSTALL_DISK
+export DISTRIBUTIONS="base.txz kernel.txz"
+export BSDINSTALL_DISTDIR="${BSDINSTALL_DISTDIR:-/usr/freebsd-dist}"
+
+if [ ! -d "$BSDINSTALL_DISTDIR" ]; then
+    echo "FATAL: distribution directory $BSDINSTALL_DISTDIR not found" >&2
+    exit 1
+fi
+for f in base.txz kernel.txz; do
+    [ -f "$BSDINSTALL_DISTDIR/$f" ] || {
+        echo "FATAL: $f missing in $BSDINSTALL_DISTDIR" >&2
+        exit 1
+    }
+done
+
+# --- scripted ZFS layout through the stock installer -----------------------
+# zfsboot script variables. UNVERIFIED: exact variable names and their
+# script-mode behavior. Check against
+# /usr/src/usr.sbin/bsdinstall/scripts/zfsboot and bsdinstall(8) on your
+# point release before the first real run.
+export ZFSBOOT_DISKS="$UV_INSTALL_DISK"
+export ZFSBOOT_POOL_NAME="zroot"
+export ZFSBOOT_VDEV_TYPE="stripe"
+
+bsdinstall zfsboot
+
+CHROOT="${BSDINSTALL_CHROOT:-/mnt}"
+[ -d "$CHROOT" ] || { echo "FATAL: target chroot $CHROOT missing" >&2; exit 1; }
+
+# Serial console so the test harness can drive the installed system.
+# UNVERIFIED: console= values - check loader.conf(5) / loader(8).
+cat > "$CHROOT/boot/loader.conf" <<'EOF'
+console="comconsole,efi"
+EOF
+
+# Getty on the serial line, marked secure so root logs in without a
+# password. TEST ONLY. UNVERIFIED: exact ttys(5) line format.
+sed -i '' -E 's/^#?ttyu0.*/ttyu0  "\/usr\/libexec\/getty std.9600"  vt100  on secure/' "$CHROOT/etc/ttys"
+
+# Minimal system configuration. UNVERIFIED: none of these keys should
+# surprise anyone, but check rc.conf(5) anyway.
+cat > "$CHROOT/etc/rc.conf" <<'EOF'
+hostname="uv-stage1"
+zfs_enable="YES"
+EOF
+
+# Root password for the TEST image only (VERIFY: pw(8) -h 0 behavior).
+printf 'stage1test\n' | chroot "$CHROOT" pw usermod root -h 0
+
+# Completion markers: file lands inside the BE's root dataset so it is
+# covered by BE rollback (not in /var, which is a shared dataset).
+: > "$CHROOT/root/uv-stage1-installed"
+echo "UV-STAGE1-INSTALL-DONE"

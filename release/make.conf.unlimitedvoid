@@ -1,0 +1,3 @@
+# make.conf entries for the UnlimitedVoid release build (make.conf(5)).
+# Intentionally almost empty: stock build, change one thing at a time.
+# Add entries only when a measured need exists, one at a time.

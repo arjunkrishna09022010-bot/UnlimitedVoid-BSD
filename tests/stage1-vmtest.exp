@@ -1,0 +1,142 @@
+#!/usr/bin/env expect
+# Stage 1 acceptance test (runs via tests/run-stage1-vmtest.sh).
+# Phase 1: unattended install, wait for the completion marker, stop the VM.
+# Phase 2: boot from disk, create + activate BE stage1-test, reboot.
+# Phase 3: write a marker INSIDE the booted test BE, activate default, reboot.
+# Phase 4: verify the marker is gone (rollback worked) and the pool is healthy.
+# PASS: prints UV-STAGE1-TEST-PASS and exits 0.
+
+set timeout 60
+
+if {![info exists env(UV_ISO)] || ![info exists env(UV_DISK)] || ![info exists env(OVMF_FIRMWARE)]} {
+    puts "FATAL: UV_ISO, UV_DISK and OVMF_FIRMWARE must be set (use run-stage1-vmtest.sh)"
+    exit 1
+}
+
+set iso  $env(UV_ISO)
+set disk $env(UV_DISK)
+set fw   $env(OVMF_FIRMWARE)
+set ram  $env(UV_RAM_MB)
+if {$env(UV_QEMU_ACCEL) ne ""} {
+    set accel [list -accel $env(UV_QEMU_ACCEL)]
+} else {
+    set accel {}
+}
+
+log_file -a uv-stage1-serial.log
+
+proc boot_vm {with_cd} {
+    global disk fw ram accel iso
+    if {$with_cd} {
+        set cd [list -cdrom $iso]
+    } else {
+        set cd {}
+    }
+    spawn qemu-system-x86_64 -machine q35 -m $ram {*}$accel \
+        -bios $fw -display none -monitor none -serial stdio \
+        -drive file=$disk,format=raw,if=virtio {*}$cd \
+        -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+}
+
+proc stop_vm {} {
+    catch {exec kill -TERM [exp_pid]}
+    sleep 3
+    catch {exec kill -9 [exp_pid]}
+    catch {wait}
+}
+
+proc login_root {} {
+    set timeout 900
+    expect {
+        -ex {login:} {}
+        timeout { puts "FATAL: no login prompt"; exit 3 }
+        eof     { puts "FATAL: VM exited before login"; exit 3 }
+    }
+    send "root\r"
+    expect {
+        -re {# $} {}
+        timeout { puts "FATAL: no root shell"; exit 3 }
+    }
+    # Normalize the prompt so later matches are unambiguous.
+    send "set prompt='UV> '\r"
+    expect {
+        -ex {UV> } {}
+        timeout { puts "FATAL: could not set prompt"; exit 3 }
+    }
+}
+
+proc run_cmd {c} {
+    send -- "$c\r"
+    expect {
+        -ex {UV> } {}
+        timeout { puts "FATAL: timeout waiting after: $c"; exit 3 }
+    }
+}
+
+# ---------------------------------------------------------------- Phase 1
+puts "=== PHASE 1: unattended install ==="
+set timeout 7200
+boot_vm 1
+expect {
+    -ex {UV-STAGE1-INSTALL-DONE} { puts ">>> install completed" }
+    timeout { puts "FATAL: install did not finish in time"; exit 2 }
+    eof     { puts "FATAL: VM exited during install"; exit 2 }
+}
+stop_vm
+
+# ---------------------------------------------------------------- Phase 2
+puts "=== PHASE 2: first boot, create + activate stage1-test BE ==="
+set timeout 120
+boot_vm 0
+login_root
+set timeout 120
+run_cmd {uname -a}
+run_cmd {zpool status zroot}
+run_cmd {bectl create stage1-test}
+run_cmd {bectl activate stage1-test}
+run_cmd {bectl list}
+send "reboot\r"
+expect {
+    eof {}
+    timeout {}
+}
+stop_vm
+
+# ---------------------------------------------------------------- Phase 3
+puts "=== PHASE 3: boot test BE, write marker, activate default ==="
+set timeout 120
+boot_vm 0
+login_root
+set timeout 120
+run_cmd {echo stage1 > /root/uv-stage1-marker}
+run_cmd {cat /root/uv-stage1-marker}
+run_cmd {bectl activate default}
+send "reboot\r"
+expect {
+    eof {}
+    timeout {}
+}
+stop_vm
+
+# ---------------------------------------------------------------- Phase 4
+puts "=== PHASE 4: verify rollback removed the marker ==="
+set timeout 120
+boot_vm 0
+login_root
+set timeout 120
+send -- {if [ -f /root/uv-stage1-marker ]; then echo UV-STAGE1-ROLLBACK-FAIL; else echo UV-STAGE1-ROLLBACK-OK; fi}\r
+expect {
+    -ex {UV-STAGE1-ROLLBACK-OK} {
+        puts ">>> rollback round trip succeeded"
+    }
+    -ex {UV-STAGE1-ROLLBACK-FAIL} {
+        puts "FATAL: marker survived the rollback"
+        exit 4
+    }
+    timeout { puts "FATAL: no rollback verdict"; exit 3 }
+}
+run_cmd {zpool status zroot}
+run_cmd {bectl list}
+
+puts "UV-STAGE1-TEST-PASS"
+exit 0

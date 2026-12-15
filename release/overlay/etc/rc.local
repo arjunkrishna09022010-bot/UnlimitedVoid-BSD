@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stage 1 TEST ONLY auto-install hook, injected into the installer ISO by
+# tests/inject-into-iso.sh. The stock FreeBSD media does not ship this
+# file, and the production installer must never include it.
+# rc(8) executes /etc/rc.local at the end of multi-user boot.
+
+if [ -f /root/uv-install.script ]; then
+    /usr/sbin/bsdinstall script /root/uv-install.script
+else
+    echo "UV-STAGE1: no install script found, dropping to normal boot" > /dev/console
+fi

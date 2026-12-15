@@ -1,0 +1,14 @@
+# Build artifacts
+*.iso
+*.img
+*.qcow2
+*.raw
+*.log
+serial*.log
+uv-stage1-disk.raw*
+efiboot.img
+# Release build scratch
+/uv-release/
+# Editor and OS noise
+*.swp
+.DS_Store
