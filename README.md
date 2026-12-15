@@ -146,3 +146,19 @@ Stated so they are never promised later: no macOS application compatibility or A
 ## Evidence levels
 
 Every major claim in the project carries a level — L0 speculation, L1 planned/unverified, L2 supported by documentation, L3 verified in a test VM, L4 validated on real hardware, L5 repeatedly validated under adversarial conditions. A claim moves up one level at a time, only with evidence attached. Everything on this page is currently L0–L1. The verified-claims changelog will be kept as the real product documentation.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `kernconf/UNLIMITEDVOID` | Stage 1 kernel configuration (GENERIC-based, documented) |
+| `release/` | Stage 1 release build configuration (make.conf, src.conf, release config) |
+| `release/overlay/` | Test-installer overlay injected into the ISO (rc.local hook + scripted install) |
+| `tests/` | ISO injection script and the QEMU/OVMF Stage 1 acceptance test |
+| [`docs/STAGE-01.md`](docs/STAGE-01.md) | Stage 1 report: verification checklist, unverified assumptions, failure modes, red-team findings, evidence levels |
+| `README.md` | This file |
+
+## Build progress
+
+- **Stage 1 (installer + ZFS layout): files committed December 2026 — nothing executed yet, everything L1/L2.** See [`docs/STAGE-01.md`](docs/STAGE-01.md) for the verification checklist to run on a FreeBSD 14.x build host.
+- Next gate: run the checklist in a QEMU/OVMF VM until `UV-STAGE1-TEST-PASS`; only then promote Stage 1 claims to L3 and start Stage 2 (`voidctl` + `system.toml`).
