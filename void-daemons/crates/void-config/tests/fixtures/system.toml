@@ -1,0 +1,61 @@
+# Test fixture: identical in shape to void-daemons/etc/system.toml.
+# Kept as a file so include_str! catches TOML syntax errors at compile time.
+
+version = 1
+
+[system]
+hostname = "void-workstation"
+
+[packages]
+install = ["gnome", "firefox", "keepassxc", "llama-cpp"]
+remove = ["telnet"]
+
+[sysctl]
+"kern.ipc.maxsockbuf" = "4194304"
+"vfs.zfs.arc_max" = "8589934592"
+
+[loader]
+"zfs_load" = "YES"
+"kern.geom.label.gptid.enable" = "0"
+
+[firewall]
+enabled = true
+rules = [
+  "set skip on lo0",
+  "block in log",
+  "pass out inet keep state",
+  "pass in inet proto tcp to port { 22 443 }",
+]
+
+[zfs]
+pool = "zroot"
+
+[zfs.datasets."zroot/home"]
+recordsize = "1M"
+compression = "lz4"
+atime = "off"
+
+[zfs.datasets."zroot/ports"]
+compression = "zstd"
+
+[[domains]]
+name = "web"
+autostart = true
+vnet = true
+bridge = "uvbr0"
+memory_mb = 512
+cpus = 2
+
+[[domains]]
+name = "ai"
+autostart = true
+vnet = true
+bridge = "uvbr0"
+memory_mb = 4096
+cpus = 4
+
+[gpu]
+profile = "desktop"
+
+[desktop]
+preset = "gnome-macos"

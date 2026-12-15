@@ -1,0 +1,76 @@
+# /etc/unlimitedvoid/system.toml — desired state for an UnlimitedVoid workstation.
+# Managed by voidctl. See docs/STAGE-02.md for the stage report and the list of
+# UNVERIFIED assumptions that must be checked on a real FreeBSD 14.x host.
+
+version = 1
+
+[system]
+hostname = "void-workstation"
+
+[packages]
+# pkg(8) names. Only these lists are managed; anything else installed on the
+# machine is left untouched (and reported as unmanaged, never removed).
+install = ["gnome", "firefox", "keepassxc", "llama-cpp"]
+remove = ["telnet"]
+
+[sysctl]
+# Runtime kernel tunables (sysctl(8)). Values are strings, exactly as sysctl
+# reports them. Persistence across reboots (/etc/sysctl.conf) is a later-stage
+# feature; this stage sets them at runtime.
+"kern.ipc.maxsockbuf" = "4194304"
+"vfs.zfs.arc_max" = "8589934592"
+
+[loader]
+# /boot/loader.conf tunables (loader.conf(5)). Applied by rewriting the
+# managed keys in the file; takes effect on next boot.
+"zfs_load" = "YES"
+"kern.geom.label.gptid.enable" = "0"
+
+[firewall]
+# pf ruleset (pf.conf(5) syntax), applied atomically via `pfctl -f`.
+# NOTE: this example is a placeholder, not a reviewed security policy — tune
+# before enabling pf for real.
+enabled = true
+rules = [
+  "set skip on lo0",
+  "block in log",
+  "pass out inet keep state",
+  "pass in inet proto tcp to port { 22 443 }",
+]
+
+[zfs]
+# Pool used for the pre-apply recursive safety snapshot (`zfs snapshot -r`).
+pool = "zroot"
+
+[zfs.datasets."zroot/home"]
+recordsize = "1M"
+compression = "lz4"
+atime = "off"
+
+[zfs.datasets."zroot/ports"]
+# zstd needs OpenZFS 2.0+ (FreeBSD 13+ ships it; verify on 14.x per zfsprops(7))
+compression = "zstd"
+
+[[domains]]
+# Sandboxed domain (VNET jail). Stage 2 only parses/validates/reports these;
+# jail provisioning is a later stage.
+name = "web"
+autostart = true
+vnet = true
+bridge = "uvbr0"
+memory_mb = 512
+cpus = 2
+
+[[domains]]
+name = "ai"
+autostart = true
+vnet = true
+bridge = "uvbr0"
+memory_mb = 4096
+cpus = 4
+
+[gpu]
+profile = "desktop" # desktop | compute | passthrough
+
+[desktop]
+preset = "gnome-macos" # none | gnome-macos

@@ -12,3 +12,7 @@ efiboot.img
 # Editor and OS noise
 *.swp
 .DS_Store
+
+# Rust build artifacts (void-daemons workspace)
+target/
+**/target/
