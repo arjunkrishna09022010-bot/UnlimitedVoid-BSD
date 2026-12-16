@@ -70,10 +70,25 @@ pub fn zfs_mount(target: &str) -> Vec<String> {
 }
 
 /// Full (non-incremental) stream of one snapshot to stdout.
-/// Core documented form of `zfs send <snapshot>` (low risk). v1 sends full
-/// streams only; incremental send is future work tracked in docs/STAGE-03.md.
+/// Core documented form of `zfs send <snapshot>` (low risk).
 pub fn zfs_send_full(snapshot_full: &str) -> Vec<String> {
     vec!["zfs".into(), "send".into(), snapshot_full.into()]
+}
+
+/// Incremental stream between two snapshots of the SAME dataset.
+/// Review finding M15: only full sends existed; replication re-sent
+/// everything every run. UNVERIFIED(L1): zfs(8) `-I <snap>` — "generate a
+/// stream that packages all the intermediate snapshot[s] between the first
+/// argument and the second"; verify on 14.x with two real snapshots before
+/// trusting (STAGE-03 checklist).
+pub fn zfs_send_incremental(from_snapshot: &str, to_snapshot: &str) -> Vec<String> {
+    vec![
+        "zfs".into(),
+        "send".into(),
+        "-I".into(),
+        from_snapshot.into(),
+        to_snapshot.into(),
+    ]
 }
 
 /// Resume an interrupted receive-side stream.
@@ -87,15 +102,17 @@ pub fn zfs_send_resume(token: &str) -> Vec<String> {
 }
 
 /// Receive a stream into a dataset, saving partial state so an interrupted
-/// transfer can be resumed.
-/// UNVERIFIED(L1): zfs(8) — `receive -s` = "store the partially-completed
-/// state locally". Verify, including the property name spelling of
-/// `receive_resume_token` (zfsprops(7)).
+/// transfer can be resumed. `-u` means the received dataset is NOT mounted
+/// and its mountpoint property is not used — review finding M15: without
+/// it, `zfs receive` could mount the incoming dataset over LIVE receiver
+/// paths. UNVERIFIED(L1): zfs(8) — `-s` (store partial state) combined
+/// with `-u` (no mount); verify both on 14.x (STAGE-03 checklist).
 pub fn zfs_receive_resumable(target_dataset: &str) -> Vec<String> {
     vec![
         "zfs".into(),
         "receive".into(),
         "-s".into(),
+        "-u".into(),
         target_dataset.into(),
     ]
 }
@@ -117,13 +134,19 @@ pub fn zfs_get_receive_resume_token(target_dataset: &str) -> Vec<String> {
     ]
 }
 
-/// Run a zfs receive on a remote host via ssh(1): trailing arguments after
-/// the host are passed as the remote command line. UNVERIFIED(L1): the exact
-/// remote zfs path assumed to be on the remote PATH, and whether the remote
-/// shell mangles arguments (it should not for these simple argvs). Verify
-/// with a real ssh target before trusting.
+/// Run a zfs receive on a remote host via ssh(1). Review finding H8: the
+/// remote command used to be appended as raw argv words (option injection
+/// via the host, shell injection via the dataset). Now the host is
+/// validated in send::validate_ssh_host BEFORE this function, and the
+/// remote command is emitted as ONE argv element, each word POSIX
+/// single-quoted, so the remote shell cannot reinterpret anything.
+/// UNVERIFIED(L1): the remote zfs path assumed to be on the remote PATH;
+/// verify with a real ssh target before trusting (STAGE-03 checklist).
 pub fn ssh_receive(host: &str, remote_argv: &[String]) -> Vec<String> {
-    let mut argv = vec!["ssh".into(), host.into()];
-    argv.extend(remote_argv.iter().cloned());
-    argv
+    let remote_cmd = remote_argv
+        .iter()
+        .map(|w| crate::send::shell_single_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    vec!["ssh".into(), host.into(), remote_cmd]
 }
