@@ -66,7 +66,7 @@ pub fn sysctl_get(keys: &[String]) -> Vec<String> {
     argv
 }
 
-/// Set a runtime sysctl. `name=value` syntax is the documented core of
+/// Set a runtime sysctl. `sysctl name=value` syntax is the documented core of
 /// sysctl(8) (low risk), cited here for completeness.
 pub fn sysctl_set(key: &str, value: &str) -> Vec<String> {
     vec!["sysctl".into(), format!("{key}={value}")]
@@ -83,7 +83,7 @@ pub fn zfs_get_props(dataset: &str, props: &[String]) -> Vec<String> {
         "-H".into(),
         "-o".into(),
         "property,value".into(),
-        props.join(",").into(),
+        props.join(","),
         dataset.into(),
     ]
 }

@@ -1,0 +1,154 @@
+#!/bin/sh
+# void-healthcheck — boot-time health gate for candidate boot environments
+# (UnlimitedVoid BSD, blueprint Stage 4: "updates that recover themselves").
+#
+# Contract with void-update (see void-daemons/crates/void-update):
+#   /var/lib/void-update/candidate   line 1: candidate BE name
+#                                    line 2: previous stable BE name
+#   Flag file present   = "this boot is a candidate under test":
+#                         checks pass  -> bectl activate <candidate> (permanent)
+#                                         flag removed, update confirmed
+#                         checks fail  -> bectl activate <stable> + reboot,
+#                                         unattended recovery
+#   Flag absent/cleared = ordinary boot; this script does nothing.
+#
+# UNVERIFIED(L1/L2) until the docs/STAGE-04.md checklist has run on a
+# FreeBSD 14.x VM: rc.subr ordering (BEFORE: LOGIN), bectl(8) activate
+# semantics from a candidate BE, netstat(1) flags, logger(1) -t.
+#
+# Deliberate scope boundary: this gate protects against a candidate that
+# BOOTS but is broken (no network, no sshd, read-only root). A candidate
+# that fails to boot at all is caught only if `bectl activate -t` really is
+# one-shot (the single most important item on the STAGE-04 checklist).
+
+# PROVIDE: void_healthcheck
+# REQUIRE: NETWORKING SERVERS
+# BEFORE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="void_healthcheck"
+rcvar="${name}_enable"
+state_dir="/var/lib/void-update"
+flag_file="${state_dir}/candidate"
+log_file="/var/log/void-update.log"
+extra_checks_dir="/etc/healthcheck.d"
+
+load_rc_config "${name}"
+: "${void_healthcheck_enable:="NO"}"
+
+start_cmd="void_healthcheck_run"
+stop_cmd=":"
+extra_commands="status"
+
+void_healthcheck_status()
+{
+    if [ -r "${flag_file}" ]; then
+        echo "void-healthcheck: ARMED flag file at ${flag_file}:"
+        cat "${flag_file}"
+    else
+        echo "void-healthcheck: not armed"
+    fi
+}
+
+log_line()
+{
+    # logger(1) -t sets the syslog tag; UNVERIFIED(L2) — verify flag on 14.x.
+    logger -t void-healthcheck "$1" 2>/dev/null
+    echo "$(date '+%Y-%m-%dT%H:%M:%S') $1" >>"${log_file}" 2>/dev/null || true
+}
+
+# A BE name must be a plain token before it is ever handed to bectl(8).
+safe_name()
+{
+    case "$1" in
+        ""|*[!A-Za-z0-9._-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Check: the root filesystem is actually writable.
+check_root_rw()
+{
+    _probe="/.void-healthcheck-rw-probe.$$"
+    if : >"${_probe}" 2>/dev/null; then
+        rm -f "${_probe}"
+        return 0
+    fi
+    return 1
+}
+
+# Check: an IPv4 default route exists.
+# UNVERIFIED(L1): netstat(1) -rn -f inet prints "default <gw> ..." as the
+# first column on FreeBSD; verify before relying on it.
+check_default_route()
+{
+    netstat -rn -f inet 2>/dev/null | awk '$1 == "default" { found = 1 } END { exit !found }'
+}
+
+# Check: sshd is running when the config enables it. A headless workstation
+# whose sshd is dead after an update is not "healthy" by our definition.
+check_sshd_if_enabled()
+{
+    if grep -Eq '^[[:space:]]*sshd_enable="YES"' /etc/rc.conf 2>/dev/null; then
+        service sshd onestatus >/dev/null 2>&1
+    else
+        return 0
+    fi
+}
+
+# Check: every operator hook in /etc/healthcheck.d/*.sh exits 0.
+# Hooks run with the failed checks' contract: nonzero exit = unhealthy.
+check_operator_hooks()
+{
+    if [ -d "${extra_checks_dir}" ]; then
+        for _hook in "${extra_checks_dir}"/*.sh; do
+            [ -r "${_hook}" ] || return 0
+            log_line "running operator hook: ${_hook}"
+            sh "${_hook}" || return 1
+        done
+    fi
+    return 0
+}
+
+health_ok()
+{
+    check_root_rw && check_default_route && check_sshd_if_enabled \
+        && check_operator_hooks
+}
+
+void_healthcheck_run()
+{
+    if [ ! -r "${flag_file}" ]; then
+        return 0
+    fi
+
+    candidate=$(sed -n '1p' "${flag_file}" | tr -d '[:space:]')
+    stable=$(sed -n '2p' "${flag_file}" | tr -d '[:space:]')
+    if ! safe_name "${candidate}" || ! safe_name "${stable}"; then
+        log_line "flag file malformed (candidate='${candidate}' stable='${stable}'); clearing it and doing nothing"
+        rm -f "${flag_file}"
+        return 0
+    fi
+
+    # set -eu from here: every command below is expected to succeed and we
+    # handle the health branch explicitly instead of falling off a pipeline.
+    set -eu
+
+    log_line "candidate boot detected: ${candidate} (fallback: ${stable})"
+
+    if health_ok; then
+        # Candidate is healthy: promote it to permanent default.
+        bectl activate "${candidate}"
+        rm -f "${flag_file}"
+        log_line "CONFIRMED: ${candidate} promoted to stable"
+    else
+        log_line "HEALTH CHECK FAILED on ${candidate}; falling back to ${stable} and rebooting"
+        bectl activate "${stable}"
+        rm -f "${flag_file}"
+        shutdown -r now
+    fi
+}
+
+run_rc_command "$1"

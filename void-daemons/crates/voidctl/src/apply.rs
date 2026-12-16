@@ -462,6 +462,11 @@ fn run_step(step: &PlannedStep, ex: &mut dyn Executor) -> Result<usize, (String,
 /// Execute the plan. Takes the two safety nets FIRST; any later failure
 /// returns ApplyFailure carrying a partial journal so the caller can persist
 /// it and point the user at `voidctl rollback`.
+// clippy::result_large_err is intentionally allowed: ApplyFailure deliberately
+// embeds the partial journal (several Strings + a Vec) because callers must be
+// able to persist it verbatim; boxing it would move the journal to the heap for
+// no functional gain in this low-frequency code path.
+#[allow(clippy::result_large_err)]
 pub fn run_apply(plan: &ApplyPlan, ex: &mut dyn Executor) -> Result<ApplyRecord, ApplyFailure> {
     let mut record = ApplyRecord {
         unix_ts: plan.unix_ts,
