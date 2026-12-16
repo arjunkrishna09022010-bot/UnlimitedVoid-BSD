@@ -1,0 +1,16 @@
+[package]
+name = "void-snap"
+version = "0.1.0"
+edition = "2021"
+description = "Scheduled ZFS snapshots, retention, zero-copy clones and resumable replication for UnlimitedVoid BSD (Stage 3)"
+
+[dependencies]
+chrono = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[[bin]]
+name = "void-snap"
+path = "src/main.rs"

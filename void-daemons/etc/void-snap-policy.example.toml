@@ -1,0 +1,27 @@
+# void-snap retention policy — worked example (blueprint Stage 3).
+# Install as /etc/unlimitedvoid/void-snap.toml and run
+#   void-snap run --policy /etc/unlimitedvoid/void-snap.toml
+# from cron(8) or a periodic(8) script (the service wiring itself is Stage 16).
+
+# The ONE dataset this policy manages (v1 scope: one policy per dataset).
+dataset = "zroot/home"
+
+# Minimum minutes between automatic snapshots in `void-snap run`.
+# With 60, a run every 15 minutes only snapshots when the newest
+# uv-auto- snapshot is at least an hour old.
+schedule_minutes = 60
+
+# Namespace this policy owns. Do not change unless you know why; pruning
+# refuses anything outside it. NOTE: keep this key ABOVE [keep] — in TOML,
+# any key written after a [table] header belongs to that table.
+prefix = "uv-"
+
+# Retention (grandfather-father-son). A snapshot is kept if ANY class
+# keeps it; the rest are deleted by `void-snap prune --yes`.
+# The newest snapshot is always kept regardless of these numbers, and
+# snapshots not named `uv-*` are never touched.
+[keep]
+hourly = 24
+daily = 7
+weekly = 4
+monthly = 6
