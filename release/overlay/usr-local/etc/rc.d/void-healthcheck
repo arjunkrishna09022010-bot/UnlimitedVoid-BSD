@@ -1,0 +1,227 @@
+#!/bin/sh
+# Contract marker: void-healthcheck v2 (2026-12-16)
+# void-healthcheck — boot-time health gate for candidate boot environments
+# (UnlimitedVoid BSD, blueprint Stage 4: "updates that recover themselves").
+#
+# Contract with void-update (void-daemons/crates/void-update):
+#   /var/lib/void-update/candidate   line 1: candidate BE name
+#                                    line 2: previous stable BE name
+#   The file lives INSIDE the candidate BE: prepare() writes it (plus the
+#   candidate's state.json, phase=activated) into the mounted candidate
+#   before unmounting it — review finding H1 in docs/REVIEW-01.md. A normal
+#   boot of any other BE never sees this flag.
+#
+#   Flag present = "this boot is a candidate under test":
+#     checks pass -> /usr/local/bin/void-update confirm
+#                    (bectl activate <candidate> permanent,
+#                     state Activated->Confirmed->Idle, flag cleared)
+#     checks fail -> /usr/local/bin/void-update rollback, then reboot
+#                    (unattended recovery to the stable BE)
+#
+#   If the void-update binary is missing (Stage-1-only test images), this
+#   script falls back to raw bectl(8) commands and does NOT touch the
+#   update state file.
+#
+# UNVERIFIED(L1/L2) until the docs/STAGE-04.md checklist has run on a
+# FreeBSD 14.x VM: rc.subr ordering (REQUIRE: LOGIN sshd), bectl(8) activate
+# semantics from a candidate BE, netstat(1) flags, the current-BE detection
+# awk below, logger(1) -t.
+#
+# Deliberate scope boundary: this gate protects against a candidate that
+# BOOTS but is broken (no network, no sshd, read-only root). A candidate
+# that fails to boot at all is caught only if `bectl activate -t` really is
+# one-shot (the single most important item on the STAGE-04 checklist).
+
+# PROVIDE: void_healthcheck
+# REQUIRE: LOGIN sshd
+# KEYWORD: shutdown
+#
+# Review fix (docs/REVIEW-01.md, finding M11): the previous header was
+# "REQUIRE: SERVERS + BEFORE: LOGIN", which orders the gate BEFORE the login
+# services — sshd had not even started yet, so the sshd check would fail on
+# every healthy boot and bounce the machine back to the old BE. The gate now
+# runs after LOGIN/sshd. Honest trade-off: on a broken candidate the login
+# prompt appears briefly before the automatic reboot.
+
+. /etc/rc.subr
+
+name="void_healthcheck"
+rcvar="${name}_enable"
+state_dir="/var/lib/void-update"
+flag_file="${state_dir}/candidate"
+update_bin="/usr/local/bin/void-update"
+log_file="/var/log/void-update.log"
+extra_checks_dir="/etc/healthcheck.d"
+net_wait_seconds=20          # DHCP can lag; poll this long for a default route
+
+load_rc_config "${name}"
+: "${void_healthcheck_enable:="NO"}"
+
+start_cmd="void_healthcheck_run"
+stop_cmd=":"
+extra_commands="status"
+
+void_healthcheck_status()
+{
+    if [ -r "${flag_file}" ]; then
+        echo "void-healthcheck: ARMED flag file at ${flag_file}:"
+        cat "${flag_file}"
+    else
+        echo "void-healthcheck: not armed"
+    fi
+}
+
+log_line()
+{
+    # logger(1) -t sets the syslog tag; UNVERIFIED(L2) — verify flag on 14.x.
+    logger -t void-healthcheck "$1" 2>/dev/null
+    echo "$(date '+%Y-%m-%dT%H:%M:%S') $1" >>"${log_file}" 2>/dev/null || true
+}
+
+# A BE name must be a plain token before it is ever handed to bectl(8).
+safe_name()
+{
+    case "$1" in
+        ""|*[!A-Za-z0-9._-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# The BE we booted from: the `bectl list` row whose mountpoint is /.
+# UNVERIFIED(L1): assumes columns "Name Active Mountpoint Space" — verify in
+# STAGE-04 checklist item 2. Empty output means "cannot tell"; callers treat
+# that as no opinion.
+current_be()
+{
+    bectl list 2>/dev/null | awk 'NR>1 && $3 == "/" { print $1; exit }'
+}
+
+# Check: the root filesystem is actually writable.
+check_root_rw()
+{
+    _probe="/.void-healthcheck-rw-probe.$$"
+    if : >"${_probe}" 2>/dev/null; then
+        rm -f "${_probe}"
+        return 0
+    fi
+    return 1
+}
+
+# Check: an IPv4 default route exists — but WAIT for it first. DHCP on a
+# fresh boot commonly finishes after multi-user start; failing instantly
+# would bounce healthy candidates (review finding M11).
+# UNVERIFIED(L1): netstat(1) -rn -f inet prints "default <gw> ..." as the
+# first column on FreeBSD; verify before relying on it.
+have_default_route()
+{
+    netstat -rn -f inet 2>/dev/null | awk '$1 == "default" { found = 1 } END { exit !found }'
+}
+
+check_default_route()
+{
+    _waited=0
+    while ! have_default_route; do
+        [ "${_waited}" -ge "${net_wait_seconds}" ] && return 1
+        sleep 2
+        _waited=$((_waited + 2))
+    done
+    return 0
+}
+
+# Check: sshd is running when the config enables it. The rc header orders
+# this script after LOGIN/sshd so a healthy system actually has sshd up by
+# now (see header comment). A headless workstation whose sshd is dead after
+# an update is not "healthy" by our definition.
+check_sshd_if_enabled()
+{
+    if grep -Eq '^[[:space:]]*sshd_enable="YES"' /etc/rc.conf 2>/dev/null; then
+        service sshd onestatus >/dev/null 2>&1
+    else
+        return 0
+    fi
+}
+
+# Check: every operator hook in /etc/healthcheck.d/*.sh exits 0.
+# Hooks run with the failed checks' contract: nonzero exit = unhealthy.
+check_operator_hooks()
+{
+    if [ -d "${extra_checks_dir}" ]; then
+        for _hook in "${extra_checks_dir}"/*.sh; do
+            [ -r "${_hook}" ] || return 0
+            log_line "running operator hook: ${_hook}"
+            sh "${_hook}" || return 1
+        done
+    fi
+    return 0
+}
+
+health_ok()
+{
+    check_root_rw && check_default_route && check_sshd_if_enabled \
+        && check_operator_hooks
+}
+
+void_healthcheck_run()
+{
+    if [ ! -r "${flag_file}" ]; then
+        return 0
+    fi
+
+    candidate=$(sed -n '1p' "${flag_file}" | tr -d '[:space:]')
+    stable=$(sed -n '2p' "${flag_file}" | tr -d '[:space:]')
+    if ! safe_name "${candidate}" || ! safe_name "${stable}"; then
+        log_line "flag file malformed (candidate='${candidate}' stable='${stable}'); clearing it and doing nothing"
+        rm -f "${flag_file}"
+        return 0
+    fi
+
+    # Booted-BE guard: if we are NOT in the BE the flag names (operator
+    # switched environments manually mid-cycle), the flag is stale — clear it
+    # and stay inert instead of promoting or rolling back blindly.
+    _current=$(current_be)
+    if [ -n "${_current}" ] && [ "${_current}" != "${candidate}" ]; then
+        log_line "flag names BE '${candidate}' but we booted '${_current}'; clearing stale flag"
+        rm -f "${flag_file}"
+        return 0
+    fi
+
+    log_line "candidate boot detected: ${candidate} (fallback: ${stable})"
+
+    # NOTE: no `set -eu` here — every branch below is explicit and guarded so
+    # the recovery path can never abort before its reboot (review finding
+    # M11: a failing `bectl activate` under set -e skipped the reboot and
+    # left the flag armed).
+    if health_ok; then
+        log_line "health checks passed; promoting ${candidate}"
+        if [ -x "${update_bin}" ]; then
+            if "${update_bin}" confirm; then
+                log_line "CONFIRMED: ${candidate} promoted to stable"
+                return 0
+            fi
+            log_line "void-update confirm FAILED; falling back to ${stable}"
+        else
+            if bectl activate "${candidate}"; then
+                rm -f "${flag_file}"
+                log_line "CONFIRMED (fallback: no void-update binary): ${candidate} promoted"
+                return 0
+            fi
+            log_line "bectl activate ${candidate} FAILED; falling back to ${stable}"
+        fi
+    else
+        log_line "HEALTH CHECK FAILED on ${candidate}; falling back to ${stable}"
+    fi
+
+    # --- failure path: recover unattended. ---
+    if [ -x "${update_bin}" ]; then
+        "${update_bin}" rollback >/dev/null 2>&1 || \
+            log_line "void-update rollback failed; using raw bectl"
+    fi
+    bectl activate "${stable}" || \
+        log_line "bectl activate ${stable} FAILED (rebooting anyway)"
+    rm -f "${flag_file}" || true
+    log_line "rebooting into ${stable}"
+    shutdown -r now
+    return 0
+}
+
+run_rc_command "$1"

@@ -2,40 +2,53 @@
 #
 # Strategy: build on stock GENERIC and change one thing at a time
 # (project operating rule). On FreeBSD 14.x, GENERIC already provides
-# most of what this OS depends on. Every line below must be checked
-# against /usr/src/sys/amd64/conf/GENERIC and /usr/src/sys/amd64/conf/NOTES
-# for YOUR point release before being trusted. Nothing here is verified yet.
+# most of what this OS depends on. Facts below were verified against
+# releng/14.0 sys/amd64/conf/GENERIC on 2026-12-16 (review finding M10):
+#   - `options VIMAGE` is IN GENERIC (line 29) — no vimage.ko module exists;
+#     the previous comment suggesting `kldload vimage` was wrong.
+#   - `options AUDIT` (line 80) and `options MAC` (line 83) are IN GENERIC.
+#   - if_wg is NOT in GENERIC; it ships as the loadable module if_wg.ko
+#     (sys/modules/if_wg exists on releng/14.0). The kld_list approach is
+#     correct for it.
+#   - vmm ships as the loadable module vmm.ko (sys/modules/vmm).
+# Still check /usr/src/sys/amd64/conf/GENERIC for YOUR point release before
+# trusting any of this on a different branch.
 #
 # Install (build host):
 #   cp kernconf/UNLIMITEDVOID /usr/src/sys/amd64/conf/UNLIMITEDVOID
 #   cd /usr/src
 #   make buildkernel KERNCONF=UNLIMITEDVOID
 #   make installkernel KERNCONF=UNLIMITEDVOID
+#
+# REVIEW CAVEAT (review finding M10): a non-GENERIC kernel is invisible to
+# freebsd-update — `freebsd-update` only updates the GENERIC kernel. Once
+# this OS ships a custom KERNCONF, kernel updates must flow through the
+# project's own update path (Stage 4 void-update --mode os against a
+# candidate BE, or source rebuilds). Document this for users; do not let
+# them expect `freebsd-update install` to roll the UNLIMITEDVOID kernel.
+#
+# release.sh caveat: release.sh checks out a FRESH source tree; the
+# KERNCONF=UNLIMITEDVOID in release/uv-release.conf only works if this file
+# is copied into that tree's sys/amd64/conf/ first (release/uv-release.conf
+# documents the step).
 
 include         GENERIC
 ident           UNLIMITEDVOID
 
-# --- dependencies of the OS (verify they are in GENERIC; do not assume) ---
+# --- dependencies of the OS: verified present in GENERIC 14.x (see above) ---
 # ZFS                        (opensolaris)   - Stage 1: root pool, BEs
+# VIMAGE                     (options)       - Stage 6/8: VNET jails
 # CAPABILITY_MODE/CAPABILITIES (Capsicum)    - Stage 7: broker helpers
 # MAC                        (framework)     - Stage 5: policy profiles
 # AUDIT                      (kernel audit)  - Stage 5: auditd support
-# HZ=1000                    (tick rate)     - high-resolution timing
-#
-# If any of the above turns out NOT to be in GENERIC for your point
-# release, uncomment the corresponding option here:
-# options         AUDIT
-# options         MAC
-# options         HZ=1000
 
 # --- deliberately kept OUT of the kernel (loadable modules instead) ---
 # vmm.ko      bhyve              (rc.conf: kld_list="vmm")     Stage 20/21
 # if_wg.ko    WireGuard          (rc.conf: kld_list="if_wg")   Stage 8
-# vimage.ko   VNET jail support  (kldload vimage)              Stage 6/8
 # linuxkpi    GPL drivers, separate modules only               Stage 11
 # nvidia      proprietary, user-installed package, never in image Stage 14
 #
-# Fallback if the vimage module proves unreliable for VNET jails on your
-# point release (rebuild required; changes the kernel, so treat as a
-# deliberate, reviewed step):
-# options         VIMAGE
+# If a dependency ever turns out NOT to be in GENERIC for a future point
+# release, add the option here as a deliberate, reviewed step (this changes
+# the kernel, and every such change must be re-tested against the BE
+# rollback path).
