@@ -210,7 +210,7 @@ mod tests {
         // live dataset.
         for argv in &calls {
             for word in argv {
-                assert!(word != "rollback" && word != "destroy", "argv={argv:?");
+                assert!(word != "rollback" && word != "destroy", "argv={argv:?}");
             }
         }
     }
