@@ -1,0 +1,173 @@
+# Driver policy — how Linux driver source applies to UnlimitedVoid
+
+**Status:** policy document for blueprint Stage 11 (Driver policy), pulled forward at
+the maintainer's request: *"using the [Linux] driver and other source code, convert
+this to rust if possible and apply it to this os."*
+**Date:** December 16, 2026
+**Scope:** strategy, licensing policy and tooling only. The per-machine driver
+*matrix* that Stage 11 also requires still needs the hardware intake form
+(blueprint section 10), which has not been filled in yet.
+
+---
+
+## 1. The request, answered honestly
+
+The request was to take the source of `torvalds/linux`, convert it to Rust "if
+possible", and apply it to UnlimitedVoid. The verdict, with evidence:
+
+**A wholesale conversion is not possible, and would be counterproductive even if
+it were.** Three independent reasons, any one of which is decisive:
+
+1. **Scale and churn.** The Linux kernel surpassed 40 million lines of code with
+   6.14-rc1 in January 2025 (Wikipedia, "Linux kernel"). Thousands of commits
+   land every week; a point-in-time translation of the drivers tree would be
+   obsolete before it compiled. No mechanism exists to keep a translated fork in
+   sync with upstream review, security fixes and hardware enablement.
+2. **API mismatch.** Linux drivers are written against the Linux driver core —
+   the device model, its bus probing, its locking and allocation APIs, sysfs.
+   FreeBSD drivers are written against `newbus(9)` and completely different
+   kernel interfaces. A line-by-line "conversion" of a Linux driver to Rust
+   would still speak Linux-internal abstractions and would still not run on a
+   FreeBSD kernel. The honest name for it is a *rewrite*, not a conversion, and
+   it would have to be re-verified device by device.
+3. **License.** Linux is GPL-2.0-only (`COPYING` in the torvalds/linux tree). A
+   translation of a program is legally a derivative work of that program. Our
+   charter (blueprint rule 7) is BSD-2/3-Clause, MIT or Apache-2.0 for our own
+   code, with GPL-derived code confined to *separate loadable modules, never the
+   base kernel*. Wholesale adoption of Linux driver code would flip the license
+   of the entire distribution. Non-starter.
+
+So: not possible. But a large part of what the request is *for* — getting real
+hardware, including drivers born in the Linux tree, working on UnlimitedVoid —
+is achievable. That is section 2.
+
+## 2. The three channels we actually use
+
+### Channel A — LinuxKPI: adopt upstream Linux drivers, as GPL loadable modules
+
+FreeBSD already consumes selected Linux drivers through the Linux Kernel
+Programming Interface (LinuxKPI) compatibility layer. This is mature,
+documented practice, not our invention:
+
+* The FreeBSD 2025Q1 status report (LinuxKPI wireless) states the currently
+  supported drivers are `iwlwifi(4)`, `rtw88(4)` and `rtw89(4)`.
+* The `iwlwifi(4)` man page (FreeBSD 15.2-RELEASE) states the driver "is derived
+  from Intel's Linux iwlwifi driver based on Linux version 7.0".
+
+**Policy for UnlimitedVoid** (this is the Stage 11 policy, fixed now):
+
+1. LinuxKPI-based drivers ship **only as separate loadable kernel modules**
+   (`kld_list` / `kernconf` `NO` + module packages), never compiled into the
+   base kernel — blueprint rule 7. The `kernconf/UNLIMITEDVOID` file already
+   encodes this.
+2. **Version pinning.** Every LinuxKPI module records the exact upstream Linux
+   version it was ported from (commit message + package description). Bumping a
+   pin is a separate, reviewed change gated by the Stage 11 regression set:
+   load, unload, suspend/resume, hotplug — on the named test machine, with
+   results logged. No bump without test evidence.
+3. **No untested support claims.** A device appears in our support matrix only
+   after it has been tested on real hardware (blueprint Stage 11: "Never claim
+   support for a device that has not been tested on real hardware"). Until the
+   hardware intake form (blueprint section 10) is filled in, the matrix stays
+   empty and every row would be L0 — so it is not written yet.
+
+**Open item (UNVERIFIED, L1):** the exact out-of-tree build recipe for LinuxKPI
+modules against a FreeBSD 14.x source tree (paths under `sys/compat/linuxkpi`,
+kmod Makefile variables) has not been proven on a FreeBSD host. It must be
+worked out and demonstrated on a test machine before Stage 11 exits; the
+starting point to verify is `src/compat/linuxkpi` in the FreeBSD src tree and
+the existing wifi ports built from it. We do not guess the recipe here.
+
+### Channel B — driver identity *data*, not code
+
+Linux driver sources contain the PCI/USB ID tables that say "this device is
+handled by this driver". The *data* is useful to us even though the *code* is
+not: it powers Stage 12 (`void-hw`), which must map what the user's machine has
+to what we can run.
+
+New tool: `tools/driver-db/normalize-modules-alias.sh` converts a Linux
+`modules.alias` file (generated by `depmod(8)` on any Linux system or kernel
+build) into a sorted TSV of `bus, vendor, device, module` rows for PCI and USB.
+Stage 12 will join that against `pciconf -l` / `usbconfig` output on the
+FreeBSD side, combined with the FreeBSD-side module map, to produce the
+versioned TOML hardware database the blueprint specifies.
+
+**Licensing stance for the data pipeline:** `modules.alias` is generated from
+GPL-licensed source. We therefore **never commit extracted tables into this
+BSD-licensed repository** — the repo gets only the converter script and small
+*synthetic* test fixtures. Generated TSV files stay on the operator's machine
+and are recorded with the Linux version they came from (the pinning tie-in).
+This keeps the derivative-work question out of our repository entirely.
+
+### Channel C — Rust: in our userland now; kernel Rust stays a research spike
+
+Rust kernel drivers exist and are landing in Linux (the Rust rewrite of Android
+Binder was merged in Linux v6.18-rc1, per rust-for-linux.com; initial Rust
+support entered the kernel in 6.1). That proves the model — *inside Linux*.
+Rust-for-Linux abstractions wrap Linux-internal APIs; they do not transfer to
+FreeBSD any more than the C drivers do.
+
+FreeBSD is building its own Rust kernel support: the FreeBSD Q4-2025 status
+report (kernel Rust) describes the Rust KPIs as "currently under development
+and not very stable", supporting x86-64 and aarch64 only. Press coverage
+(Phoronix) frames it as stable enough for developers to *try* this year; the
+project's own report is more conservative, and we follow the project's own
+report.
+
+**Policy for UnlimitedVoid:**
+
+1. **Today:** all new UnlimitedVoid userland tooling is Rust — `voidctl`
+   (Stage 2), `void-snap` (Stage 3). This is where Rust is mature and safe for
+   us, and it is already happening.
+2. **Kernel Rust = time-boxed research spike, scheduled after M1**, evidence
+   level L0. Deliverable: one toy driver written against FreeBSD's experimental
+   Rust KPIs on a disposable test VM, behind a boot environment so a hang or
+   panic costs a reboot, nothing more. Its purpose is to answer "is this usable
+   yet?" with data instead of opinion. It produces **no support claims**.
+3. If a Linux-originated driver is needed on UnlimitedVoid, the path is
+   Channel A (LinuxKPI port, C, GPL module) — *not* "convert it to Rust".
+   Conversion adds rewrite risk on top of porting risk for zero user benefit.
+
+## 3. Decision table
+
+| Claim | Level | Evidence |
+| --- | --- | --- |
+| Linux ~40M LOC; conversion infeasible | L2 (public facts; conclusion is arithmetic) | Wikipedia "Linux kernel", 6.14-rc1 Jan 2025 |
+| Translated GPL code remains GPL; conflicts with base-kernel plan | L2 | GPL-2.0 `COPYING`, derivative-work doctrine; blueprint rule 7 |
+| FreeBSD ships Linux-origin wifi drivers via LinuxKPI (iwlwifi, rtw88, rtw89) | L3 (upstream documents it; verification on *our* target hardware still pending) | FreeBSD 2025Q1 status report; iwlwifi(4) man page |
+| Out-of-base LinuxKPI module build recipe for 14.x | L1 — UNVERIFIED, must be proven on a host | to verify: FreeBSD src tree `sys/compat/linuxkpi` |
+| Rust drivers work in production Linux kernels | L2 | rust-for-linux.com (Binder merged v6.18-rc1) |
+| Rust-for-Linux abstractions usable on FreeBSD | L0 — false as stated | abstractions bind to Linux APIs (architecture fact) |
+| FreeBSD Rust KPIs usable for a real driver today | L1 — experimental | FreeBSD Q4-2025 status report: "not very stable", x86-64/aarch64 only |
+| `modules.alias` maps device IDs to drivers | L2 | `depmod(8)` on any Linux system |
+
+## 4. What this changes in the roadmap
+
+* **Stage 11 (Driver policy):** policy fixed by this document; the device
+  *matrix* and the LinuxKPI build recipe remain open. The matrix is blocked on
+  the hardware intake form (blueprint section 10) — **please fill that in**;
+  the recipe is blocked on a FreeBSD test host.
+* **Stage 12 (void-hw):** will consume this repository's driver-ID pipeline
+  (`tools/driver-db/`) plus FreeBSD-side probing (`pciconf(8)`, `usbconfig(8)`)
+  to build the versioned hardware database. Unknown devices are reported and
+  never auto-loaded; user overrides always win — unchanged from the blueprint.
+* **Nothing in Stages 3-10 changes.** The driver work does not gate or
+  accelerate them; they stay in dependency order per the blueprint roadmap.
+
+## 5. Sources
+
+* Wikipedia, "Linux kernel" — 40M+ LOC at 6.14-rc1, January 2025.
+  https://en.wikipedia.org/wiki/Linux_kernel
+* rust-for-linux.com, "Android Binder Driver" — merged in v6.18-rc1.
+  https://rust-for-linux.com/android-binder-driver
+* FreeBSD Project, Q1 2025 status report, "LinuxKPI wireless" — iwlwifi(4),
+  rtw88(4), rtw89(4). https://www.freebsd.org/status/report-2025-01-2025-03/lkpi-wireless
+* `iwlwifi(4)` man page, FreeBSD 15.2-RELEASE — derived from Intel's Linux
+  driver, Linux version 7.0.
+  https://man.freebsd.org/cgi/man.cgi?query=iwlwifi&sektion=4
+* FreeBSD Project, Q4 2025 status report, "Kernel Rust Support" — under
+  development, not very stable, x86-64 and aarch64 only.
+  https://www.freebsd.org/status/report-2025-10-2025-12/kernel_rust
+* Phoronix, "FreeBSD's Rust Kernel Support Could Be Stable Enough To Try This
+  Year". https://www.phoronix.com/news/FreeBSD-Q4-2025-Status-Report
+* torvalds/linux `COPYING` — GPL-2.0-only.
