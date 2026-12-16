@@ -30,14 +30,13 @@ pub const DESKTOP_PRESETS: [&str; 2] = ["none", "gnome-macos"];
 /// system.toml cannot silently invent a property. The list grows one property
 /// at a time, each one verified against zfsprops(7) on FreeBSD 14.x before it
 /// is accepted here.
-pub const ALLOWED_ZFS_PROPS: [&str; 12] = [
+pub const ALLOWED_ZFS_PROPS: [&str; 11] = [
     "compression",
     "recordsize",
     "mountpoint",
     "atime",
     "exec",
     "setuid",
-    "dedup",
     "sync",
     "quota",
     "reservation",
@@ -45,7 +44,14 @@ pub const ALLOWED_ZFS_PROPS: [&str; 12] = [
     "logbias",
 ];
 
+// NOTE: `dedup` was REMOVED from the allowlist on purpose (review finding
+// M14): the project rule is to avoid dedup (RAM/CPU cost, fragmentation
+// risk on workstations). A config that asks for dedup now gets an explicit
+// validation error pointing at that policy instead of a silently accepted
+// property.
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)] // review finding M14: [firewal] must ERROR, not vanish
 pub struct SystemConfig {
     pub version: u64,
     pub system: SystemSection,
@@ -68,11 +74,13 @@ pub struct SystemConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SystemSection {
     pub hostname: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PackagesSection {
     #[serde(default)]
     pub install: Vec<String>,
@@ -81,17 +89,20 @@ pub struct PackagesSection {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallSection {
     /// When false, the firewall is unmanaged: voidctl leaves pf entirely alone.
     #[serde(default)]
     pub enabled: bool,
     /// pf rules, one line each (pf.conf(5) syntax). Applied atomically via
-    /// `pfctl -f` after being written to voidctl's managed rules file.
+    /// `pfctl -n -f` validation then `pfctl -f` after being written to
+    /// voidctl's managed rules file (review finding M14).
     #[serde(default)]
     pub rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZfsSection {
     /// Pool voidctl takes its pre-apply recursive safety snapshot on.
     #[serde(default = "default_pool")]
@@ -123,6 +134,7 @@ fn default_true() -> bool {
 /// stage — voidctl parses, validates and reports domains; actual jail creation
 /// lands in a later stage. Fields are kept minimal on purpose.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Domain {
     pub name: String,
     #[serde(default)]
@@ -140,12 +152,14 @@ pub struct Domain {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GpuSection {
     #[serde(default)]
     pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DesktopSection {
     #[serde(default)]
     pub preset: Option<String>,
@@ -219,12 +233,29 @@ pub fn validate(cfg: &SystemConfig) -> Vec<String> {
 
     for (section, map) in [("sysctl", &cfg.sysctl), ("loader", &cfg.loader)] {
         for (k, v) in map {
-            if k.is_empty() || k.split_whitespace().count() != 1 {
-                errors.push(format!("invalid key `{k}` in [{section}]"));
+            if !valid_conf_key(k) {
+                errors.push(format!(
+                    "invalid key `{k}` in [{section}] (no whitespace, '=', newline or NUL)"
+                ));
+            }
+            if !valid_conf_value(section, v) {
+                errors.push(format!(
+                    "invalid value for key `{k}` in [{section}] (no newlines or NUL{})",
+                    if section == "loader" { ", quotes or backslashes" } else { ", '#'" }
+                ));
             }
             if v.is_empty() {
                 errors.push(format!("empty value for key `{k}` in [{section}]"));
             }
+        }
+    }
+
+    // pf rules: each element becomes exactly one line of the managed rules
+    // file (review finding M14: embedded newlines could inject extra lines
+    // past the pfctl -n validation boundary).
+    for r in &cfg.firewall.rules {
+        if r.contains(['\n', '\r', '\0']) {
+            errors.push("firewall rule contains a newline or NUL — one rule per array element".to_string());
         }
     }
 
@@ -238,6 +269,14 @@ pub fn validate(cfg: &SystemConfig) -> Vec<String> {
             ));
         }
         for (prop, value) in props {
+            if prop == "dedup" {
+                // Review finding M14: explicit policy error instead of a
+                // generic allowlist miss.
+                errors.push(
+                    "zfs property `dedup` is rejected by project policy (dedup is avoided: RAM/CPU cost, fragmentation risk); remove it or document a reviewed exception".to_string(),
+                );
+                continue;
+            }
             if !ALLOWED_ZFS_PROPS.contains(&prop.as_str()) {
                 errors.push(format!(
                     "zfs property `{prop}` on `{ds}` is not in the managed allowlist (see ALLOWED_ZFS_PROPS; verify against zfsprops(7) before adding)"
@@ -245,6 +284,11 @@ pub fn validate(cfg: &SystemConfig) -> Vec<String> {
             }
             if value.is_empty() || value.split_whitespace().count() != 1 {
                 errors.push(format!("invalid value `{value}` for zfs property `{prop}` on `{ds}`"));
+            }
+            if prop == "mountpoint" && !valid_mountpoint(value) {
+                errors.push(format!(
+                    "invalid mountpoint `{value}` on `{ds}` (must be 'none', 'legacy' or an absolute path without '..' or trailing '/')"
+                ));
             }
         }
     }
@@ -303,8 +347,48 @@ fn valid_hostname(h: &str) -> bool {
 
 fn valid_pkg_name(p: &str) -> bool {
     !p.is_empty()
+        // Review finding M14: a leading '-' would be parsed as an OPTION by
+        // pkg(8) (option injection through the package list).
+        && !p.starts_with('-')
         && p.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+}
+
+/// sysctl/loader keys: one token, no '=' (the writer emits `key=value`, so
+/// '=' in a key would parse back as a different key) and no newline/NUL
+/// (line injection into the managed files). Review finding M14.
+fn valid_conf_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.split_whitespace().count() == 1
+        && !k.chars().any(|c| matches!(c, '=' | '\n' | '\r' | '\0'))
+}
+
+/// sysctl/loader values: no newlines or NULs anywhere. loader values also
+/// reject quotes and backslashes (the writer's quoting/escaping alphabet);
+/// sysctl values reject '#' (it would truncate the persisted sysctl.conf
+/// line at the comment marker).
+fn valid_conf_value(section: &str, v: &str) -> bool {
+    let base = !v
+        .chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\0'));
+    if section == "loader" {
+        base && !v.chars().any(|c| matches!(c, '"' | '\\'))
+    } else {
+        base && !v.contains('#')
+    }
+}
+
+/// mountpoint property values: "none", "legacy", or an absolute path with
+/// no '..' component and no trailing slash (except "/" itself).
+fn valid_mountpoint(v: &str) -> bool {
+    if v == "none" || v == "legacy" || v == "/" {
+        return true;
+    }
+    v.starts_with('/')
+        && !v.ends_with('/')
+        && v.split_whitespace().count() == 1
+        && !v.contains("//")
+        && !v.split('/').any(|c| c == "..")
 }
 
 fn valid_pool_name(p: &str) -> bool {
@@ -349,6 +433,65 @@ mod tests {
         assert!(!valid_hostname("trail."));
         assert!(!valid_hostname(""));
         assert!(!valid_hostname("space name"));
+    }
+
+    #[test]
+    fn pkg_name_rules() {
+        assert!(valid_pkg_name("firefox"));
+        assert!(valid_pkg_name("keepassxc"));
+        assert!(!valid_pkg_name("-y"), "leading dash = pkg option injection");
+        assert!(!valid_pkg_name(""));
+        assert!(!valid_pkg_name("a b"));
+    }
+
+    #[test]
+    fn conf_key_value_rules() {
+        assert!(valid_conf_key("kern.ipc.maxsockbuf"));
+        assert!(!valid_conf_key("a=b"), "'=' would re-parse the written line");
+        assert!(!valid_conf_key("a\nb"), "newline = line injection");
+        assert!(valid_conf_value("sysctl", "4194304"));
+        assert!(!valid_conf_value("sysctl", "a\nb"));
+        assert!(!valid_conf_value("sysctl", "a#b"), "'#' truncates the conf line");
+        assert!(valid_conf_value("loader", "a b"), "space is quoted by the writer");
+        assert!(!valid_conf_value("loader", "a\"b"));
+        assert!(!valid_conf_value("loader", "a\\b"));
+    }
+
+    #[test]
+    fn mountpoint_rules() {
+        assert!(valid_mountpoint("none"));
+        assert!(valid_mountpoint("legacy"));
+        assert!(valid_mountpoint("/"));
+        assert!(valid_mountpoint("/mnt/data"));
+        assert!(!valid_mountpoint("relative"));
+        assert!(!valid_mountpoint("/trailing/"));
+        assert!(!valid_mountpoint("/with/../dotdot"));
+        assert!(!valid_mountpoint("/a b"));
+    }
+
+    #[test]
+    fn unknown_sections_and_fields_are_rejected() {
+        // Review finding M14: a typo like [firewal] must be an ERROR, not a
+        // silently ignored section.
+        let err = match parse(
+            "version = 1\n[system]\nhostname = \"t\"\n[firewal]\nenabled = true\n",
+        ) {
+            Ok(_) => panic!("typo'd section must fail"),
+            Err(e) => e,
+        };
+        assert!(format!("{err}").contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn dedup_is_rejected_by_policy() {
+        let text = "version = 1\n[system]\nhostname = \"t\"\n\n[zfs.datasets.\"zroot/d\"]\ndedup = \"on\"\n";
+        let err = match parse(text) {
+            Ok(_) => panic!("dedup must be rejected"),
+            Err(e) => e,
+        };
+        let msg = format!("{err}");
+        assert!(msg.contains("dedup"), "{msg}");
+        assert!(msg.contains("policy"), "{msg}");
     }
 
     #[test]
