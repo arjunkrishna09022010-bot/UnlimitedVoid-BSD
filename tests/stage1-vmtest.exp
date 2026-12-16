@@ -53,9 +53,23 @@ proc login_root {} {
         eof     { puts "FATAL: VM exited before login"; exit 3 }
     }
     send "root\r"
+    # The test image HAS a root password ('stage1test', set by the installer
+    # via `pw usermod root -h 0`). The ttys(5) 'secure' flag allows root
+    # login on the serial tty but does NOT skip the password prompt —
+    # review finding H5: without this handler expect met "Password:" and
+    # timed out on every phase.
+    expect {
+        -re {Password:} {
+            send "stage1test\r"
+        }
+        -re {# $} {
+            # No password set (or login refused a second time); fall through.
+        }
+        timeout { puts "FATAL: no password prompt or shell"; exit 3 }
+    }
     expect {
         -re {# $} {}
-        timeout { puts "FATAL: no root shell"; exit 3 }
+        timeout { puts "FATAL: no root shell after password"; exit 3 }
     }
     # Normalize the prompt so later matches are unambiguous.
     send "set prompt='UV> '\r"

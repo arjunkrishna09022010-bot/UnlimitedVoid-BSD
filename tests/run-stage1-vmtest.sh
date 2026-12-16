@@ -40,8 +40,22 @@ if [ ! -f "$UV_DISK" ]; then
     truncate -s "$UV_DISK_SIZE" "$UV_DISK"
 fi
 
-# Free-space sanity for the disk image.
+# Free-space sanity for the disk image (review finding L18: DISK_KB used to
+# be computed and never checked — the promised check did not exist). The
+# image is sparse, but the installed system plus ISO cache still need real
+# space; require the full image size as the worst case.
 DISK_KB=$(df -k "$PWD" | awk 'NR==2 {print $4}')
+DISK_SIZE_KB=$(case "$UV_DISK_SIZE" in \
+    *[Gg]) echo $(( ${UV_DISK_SIZE%[Gg]} * 1024 * 1024 )) ;; \
+    *[Mm]) echo $(( ${UV_DISK_SIZE%[Mm]} * 1024 )) ;; \
+    *[Kk]) echo $(( ${UV_DISK_SIZE%[Kk]} )) ;; \
+    *) echo "$UV_DISK_SIZE" ;; \
+esac)
+if [ "$DISK_KB" -lt "$DISK_SIZE_KB" ]; then
+    echo "FATAL: only ${DISK_KB}KB free in $PWD but the disk image needs " \
+         "${DISK_SIZE_KB}KB ($UV_DISK_SIZE). Free space or shrink UV_DISK_SIZE." >&2
+    exit 1
+fi
 echo "Using: ISO=$UV_ISO DISK=$UV_DISK ($UV_DISK_SIZE) RAM=${UV_RAM_MB}MB"
 echo "Accelerator: ${UV_QEMU_ACCEL:-TCG (slow; set UV_QEMU_ACCEL=kvm if available)}"
 
