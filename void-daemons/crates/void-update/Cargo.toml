@@ -1,0 +1,13 @@
+[package]
+name = "void-update"
+version = "0.1.0"
+edition = "2021"
+description = "Safe-update state machine for UnlimitedVoid BSD (blueprint Stage 4): candidate boot environment + boot-time health gate"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[[bin]]
+name = "void-update"
+path = "src/main.rs"

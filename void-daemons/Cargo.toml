@@ -1,11 +1,12 @@
 # void-daemons — Cargo workspace for UnlimitedVoid BSD userland daemons/tools.
 # Stage 2: voidctl (declarative configuration) + void-config (system.toml schema).
 # Stage 3: void-snap (scheduled snapshots, retention, clones, replication).
-# Later stages add more crates (domain manager, update health checker, ...).
+# Stage 4: void-update (safe-update state machine: candidate BE + health gate).
+# Later stages add more crates (domain manager, ...).
 
 [workspace]
 resolver = "2"
-members = ["crates/void-config", "crates/voidctl", "crates/void-snap"]
+members = ["crates/void-config", "crates/voidctl", "crates/void-snap", "crates/void-update"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
