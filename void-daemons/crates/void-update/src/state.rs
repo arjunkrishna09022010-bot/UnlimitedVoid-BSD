@@ -74,7 +74,7 @@ pub struct UpdateState {
     pub stable_be: String,
     /// The BE being updated / tested. Set between CandidateReady and Activated.
     pub candidate_be: Option<String>,
-    /// "pkg" (chroot pkg upgrade) or "os" (freebsd-update -b). pkg is the
+    /// "pkg" (pkg -c <BE> upgrade) or "os" (freebsd-update -b). pkg is the
     /// Stage 4 default; both are UNVERIFIED until the FreeBSD checklist runs.
     pub patch_mode: String,
     pub history: Vec<Transition>,
@@ -89,6 +89,28 @@ impl UpdateState {
             patch_mode: patch_mode.to_string(),
             history: Vec::new(),
         }
+    }
+
+    /// The state file `prepare` writes INTO the candidate BE, so that when
+    /// the candidate boots, `confirm` (Activated→Confirmed→Idle) is a legal
+    /// transition there. Review finding H2: without this, the candidate
+    /// booted with its clone of the OLD BE's stale state file and the update
+    /// cycle could never complete.
+    pub fn for_candidate(stable_be: &str, candidate_be: &str, patch_mode: &str) -> UpdateState {
+        UpdateState {
+            phase: Phase::Activated,
+            stable_be: stable_be.to_string(),
+            candidate_be: Some(candidate_be.to_string()),
+            patch_mode: patch_mode.to_string(),
+            history: Vec::new(),
+        }
+    }
+
+    /// Serialize to JSON text (for writing through an Executor into a
+    /// mounted candidate BE — `save` bypasses the executor and must not be
+    /// used for that).
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| format!("serializing state: {e}"))
     }
 
     pub fn transition(&mut self, to: Phase, unix_ts: u64, note: &str) -> Result<(), String> {
@@ -211,6 +233,18 @@ mod tests {
         s.transition(Phase::Preflight, 42, "start").unwrap();
         let text = serde_json::to_string(&s).unwrap();
         let back: UpdateState = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn candidate_view_is_activated_and_serializable() {
+        let s = UpdateState::for_candidate("default", "uv-upd-7", "pkg");
+        assert_eq!(s.phase, Phase::Activated);
+        assert_eq!(s.stable_be, "default");
+        assert_eq!(s.candidate_be.as_deref(), Some("uv-upd-7"));
+        // confirm() must be legal from this view.
+        assert!(s.phase.can_transition_to(Phase::Confirmed));
+        let back: UpdateState = serde_json::from_str(&s.to_json().unwrap()).unwrap();
         assert_eq!(back, s);
     }
 }
