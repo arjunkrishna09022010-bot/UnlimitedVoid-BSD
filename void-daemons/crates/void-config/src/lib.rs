@@ -17,6 +17,7 @@ pub const CONFIG_VERSION: u64 = 1;
 /// - `desktop`     : the single GPU is owned by the host for Wayland/GNOME
 /// - `compute`     : the GPU is reserved for local AI compute (llama.cpp)
 /// - `passthrough` : the GPU is bound for bhyve PCIe passthrough (Linux CUDA guest)
+///
 /// These are policy *names* defined by this project; the FreeBSD plumbing behind
 /// each profile lands in later stages (Stage 12+).
 pub const GPU_PROFILES: [&str; 3] = ["desktop", "compute", "passthrough"];

@@ -155,13 +155,22 @@ Every major claim in the project carries a level — L0 speculation, L1 planned/
 | `release/` | Stage 1 release build configuration (make.conf, src.conf, release config) |
 | `release/overlay/` | Test-installer overlay injected into the ISO (rc.local hook + scripted install) |
 | `tests/` | ISO injection script and the QEMU/OVMF Stage 1 acceptance test |
-| `void-daemons/` | Stage 2 Cargo workspace: `void-config` (system.toml schema + validation) and `voidctl` (declarative diff/apply/rollback CLI) |
+| `void-daemons/` | Cargo workspace: `void-config` (system.toml schema), `voidctl` (declarative diff/apply/rollback), `void-snap` (snapshots, retention, clones, replication) |
+| `tools/driver-db/` | Driver-ID pipeline: converts a Linux `modules.alias` file into the TSV that Stage 12 (`void-hw`) will join against FreeBSD probe output |
 | [`docs/STAGE-01.md`](docs/STAGE-01.md) | Stage 1 report: verification checklist, unverified assumptions, failure modes, red-team findings, evidence levels |
 | [`docs/STAGE-02.md`](docs/STAGE-02.md) | Stage 2 report: voidctl design, executed test results, FreeBSD verification checklist, unverified assumptions |
+| [`docs/STAGE-03.md`](docs/STAGE-03.md) | Stage 3 report: void-snap retention engine, safe restore, resumable replication, executed test results, checklist |
+| [`docs/DRIVER-STRATEGY.md`](docs/DRIVER-STRATEGY.md) | Driver policy (Stage 11 pulled forward): what we take from Linux and what we do not — LinuxKPI module policy, Rust policy, licensing |
 | `README.md` | This file |
+
+## Driver policy in one paragraph
+
+"Port all of Linux to Rust" is not possible and would be counterproductive: the kernel is 40M+ lines of GPL-2.0-only code speaking Linux-internal APIs, and a translation would still be GPL and still not run on FreeBSD. What UnlimitedVoid does instead is documented in [`docs/DRIVER-STRATEGY.md`](docs/DRIVER-STRATEGY.md): adopt upstream Linux drivers through FreeBSD's LinuxKPI as separate GPL loadable modules with strict version pinning and test gates; reuse Linux's driver *identity data* (not code) through `tools/driver-db/` to power hardware detection; write all of our own userland in Rust now, and treat Rust kernel drivers on FreeBSD as a research spike behind boot environments until FreeBSD's Rust KPIs stabilize. Device support is claimed only after testing on the named machine.
 
 ## Build progress
 
 - **Stage 1 (installer + ZFS layout): files committed December 2026 — nothing executed yet, everything L1/L2.** See [`docs/STAGE-01.md`](docs/STAGE-01.md) for the verification checklist to run on a FreeBSD 14.x build host.
 - **Stage 2 (declarative configuration, `voidctl` + `system.toml`): files committed December 2026.** The pure-Rust parts (schema, validation, diff engine, apply orchestration, loader merge, journal) are executed and green: 37/37 tests plus CLI smoke tests ran on the Linux host toolchain (Rust 1.100.1, `cargo test` 2026-12-16, re-verified from the pushed commit). Every FreeBSD-facing command (`pkg`, `sysctl`, `zfs`, `bectl`, `pfctl`) is generated but still unverified on FreeBSD and remains L1/L2 — see [`docs/STAGE-02.md`](docs/STAGE-02.md) for the checklist and the unverified-assumptions table.
-- Stage 2 gate to L3: run the STAGE-02 checklist on a FreeBSD 14.x host/VM (live diff against a real machine, `--dry-run` apply, one real apply with a deliberate mid-run failure, then `voidctl rollback`). Stage 1 still gates everything else: `UV-STAGE1-TEST-PASS` must exist before Stage 3.
+- **Driver policy (Stage 11 pulled forward, December 2026): strategy and tooling committed.** Full conversion of torvalds/linux is rejected with reasons and sources; LinuxKPI adoption policy, the driver-ID pipeline (`tools/driver-db/`, self-test green) and the Rust userland/kernel policy are fixed. The per-machine driver matrix still needs the hardware intake form (blueprint section 10) — not yet filled in.
+- **Stage 3 (`void-snap`): files committed December 2026.** Retention engine, safe restore (clone-then-mount, never rollback) and resumable replication implemented; 28 new tests, workspace total 65/65 green, clippy-clean, refusal gates smoke-tested (real binary refuses non-FreeBSD hosts, exit 3). All `zfs`/`ssh` argvs remain L1/L2 until the [`docs/STAGE-03.md`](docs/STAGE-03.md) checklist runs on a FreeBSD host — the resumable-send flags (`send -t`, `receive -s`, `receive_resume_token`) are the least-verified claims in the repo and are labeled as such.
+- Gates to L3: run the STAGE-01/02/03 checklists on FreeBSD 14.x test machines. `UV-STAGE1-TEST-PASS` still gates everything else; Stage 4 (safe updates) starts after the maintainer verifies the earlier stages or explicitly orders it forward (as with the driver policy).
