@@ -20,6 +20,29 @@ pub fn host_is_freebsd() -> bool {
             && String::from_utf8_lossy(&o.stdout).trim() == "FreeBSD")
 }
 
+/// True when the process runs as uid 0. Probed via `id -u` (core utility,
+/// argument list exec) instead of pulling in libc bindings.
+pub fn is_root() -> bool {
+    matches!(Command::new("id").arg("-u").output(),
+        Ok(o) if o.status.success()
+            && String::from_utf8_lossy(&o.stdout).trim() == "0")
+}
+
+/// Privileged subcommands (prepare/activate/confirm/rollback) mutate boot
+/// configuration and must run as root on a real host. `--dry-run` only
+/// prints, so it stays available to unprivileged reviewers (review finding
+/// L16: no root checks existed at all before).
+pub fn require_root(dry_run: bool) -> Result<(), String> {
+    if dry_run {
+        return Ok(());
+    }
+    if is_root() {
+        Ok(())
+    } else {
+        Err("this subcommand mutates the system and must run as root (use --dry-run to preview)".to_string())
+    }
+}
+
 impl Executor for RealExecutor {
     fn run(&mut self, argv: &[String]) -> Result<String, String> {
         if argv.is_empty() {

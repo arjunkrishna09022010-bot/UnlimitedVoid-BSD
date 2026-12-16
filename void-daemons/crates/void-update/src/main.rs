@@ -8,15 +8,17 @@
 //! Typical cycle:
 //!   void-update prepare --mode pkg        # preflight, candidate, patch, arm
 //!   void-update activate --reboot         # bectl activate -t candidate; reboot
-//!   # ... machine reboots into the candidate; void-healthcheck promotes or
-//!   #     falls back automatically (release/overlay/etc/rc.d/void-healthcheck)
+//!   # ... machine reboots into the candidate; void-healthcheck runs the
+//!   #     health checks and calls `void-update confirm` (all good) or
+//!   #     `void-update rollback` (broken) — see
+//!   #     release/overlay/usr-local/etc/rc.d/void-healthcheck
 //!   void-update status                    # confirm the outcome
 //!   void-update rollback                  # manual escape hatch, any time
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use void_update::catalog::{self, PatchMode};
-use void_update::freebsd::RealExecutor;
+use void_update::freebsd::{require_root, RealExecutor};
 use void_update::orchestrate::{self, Executor};
 use void_update::state::{unix_now, UpdateState};
 
@@ -36,7 +38,7 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let cmd = args
         .first()
-        .ok_or("usage: void-update <prepare|activate|rollback|status> [options]")?
+        .ok_or("usage: void-update <prepare|activate|confirm|rollback|status> [options]")?
         .as_str();
 
     let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
@@ -63,6 +65,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let mut ex = RealExecutor { dry_run };
+    // Review finding L16: privileged subcommands need root on the real host;
+    // --dry-run stays available to unprivileged users (it prints only).
+    if matches!(cmd, "prepare" | "activate" | "confirm" | "rollback") {
+        require_root(dry_run)?;
+    }
     match cmd {
         "prepare" => {
             let (stable, candidate) =
@@ -83,6 +90,13 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        "confirm" => {
+            // Normally invoked by void-healthcheck after the boot-time health
+            // checks passed inside the candidate; safe to run manually too.
+            let candidate = orchestrate::confirm(&mut ex, &state_dir)?;
+            println!("confirmed: {candidate} is now the permanent default");
+            Ok(ExitCode::SUCCESS)
+        }
         "rollback" => {
             let target = orchestrate::rollback(&mut ex, &state_dir, to.as_deref())?;
             println!("rolled back to: {target} (reboot to enter it)");
@@ -92,7 +106,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             status(&state_dir);
             Ok(ExitCode::SUCCESS)
         }
-        other => Err(format!("unknown command {other:?} (prepare|activate|rollback|status)")),
+        other => Err(format!(
+            "unknown command {other:?} (prepare|activate|confirm|rollback|status)"
+        )),
     }
 }
 

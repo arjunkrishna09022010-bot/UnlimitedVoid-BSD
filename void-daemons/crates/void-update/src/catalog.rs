@@ -11,7 +11,7 @@
 /// Which patching mechanism runs inside the candidate BE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchMode {
-    /// `chroot <mount> pkg upgrade -y` — package-base only. Default.
+    /// `pkg -c <mount> upgrade -y` — package-base only. Default.
     Pkg,
     /// `freebsd-update -b <mount> fetch install` — full OS patch sets.
     Os,
@@ -78,15 +78,18 @@ pub fn bectl_activate(name: &str, temporary: bool) -> Vec<String> {
     }
 }
 
-/// Package-only patchset inside the candidate BE via chroot(8).
-/// UNVERIFIED(L1): chroot(8) `chroot <dir> <cmd...>`; pkg(8) `upgrade -y`
-/// non-interactive. Inside the chroot, pkg operates on the candidate's own
-/// local database — the candidate BE is a full copy of the running system.
+/// Package-only patchset inside the candidate BE.
+/// Review finding M15: plain `chroot <dir> pkg …` leaves the candidate
+/// without a mounted devfs, which breaks package scripts that touch device
+/// nodes. `pkg -c <dir>` makes pkg(8) set up the chroot environment itself
+/// (pkg(8) GLOBAL OPTIONS: `-c, --chroot <directory>`), which is the safer
+/// documented path. UNVERIFIED(L2): verify `pkg -c` behavior on 14.x in the
+/// STAGE-04 checklist (item 5) before trusting `--mode pkg` for real.
 pub fn chroot_pkg_upgrade(be_mount: &str) -> Vec<String> {
     vec![
-        "chroot".into(),
-        be_mount.into(),
         "pkg".into(),
+        "-c".into(),
+        be_mount.into(),
         "upgrade".into(),
         "-y".into(),
     ]
@@ -180,7 +183,7 @@ mod tests {
 
         assert_eq!(
             chroot_pkg_upgrade("/tmp/.be-x"),
-            vec!["chroot", "/tmp/.be-x", "pkg", "upgrade", "-y"]
+            vec!["pkg", "-c", "/tmp/.be-x", "upgrade", "-y"]
         );
         assert_eq!(
             freebsd_update_in_be("/tmp/.be-x"),
