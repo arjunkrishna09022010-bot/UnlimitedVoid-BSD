@@ -49,6 +49,7 @@ fn converged_observed(cfg: &void_config::SystemConfig) -> ObservedState {
         // on the remove list is already absent (its remove goal satisfied).
         packages: desired.packages_install.clone(),
         sysctl: desired.sysctl.clone(),
+        hostname: Some(desired.hostname.clone()),
         loader: desired.loader.clone(),
         zfs_datasets: desired.zfs_datasets.clone(),
         pf_rules_sha256: desired.pf_rules_sha256.clone(),
@@ -78,9 +79,11 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     d
 }
 
-/// Scripted executor: logs every argv; can fail on an argv substring.
+/// Scripted executor: logs every argv and file write; can fail on an argv
+/// substring.
 struct Recording {
     log: Vec<Vec<String>>,
+    writes: Vec<(String, String)>,
     fail_on: Option<String>,
 }
 
@@ -88,12 +91,14 @@ impl Recording {
     fn new() -> Self {
         Recording {
             log: Vec::new(),
+            writes: Vec::new(),
             fail_on: None,
         }
     }
     fn failing_on(pat: &str) -> Self {
         Recording {
             log: Vec::new(),
+            writes: Vec::new(),
             fail_on: Some(pat.to_string()),
         }
     }
@@ -109,6 +114,11 @@ impl Executor for Recording {
         }
         Ok(String::new())
     }
+
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), String> {
+        self.writes.push((path.to_string(), content.to_string()));
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- diff
@@ -121,6 +131,7 @@ fn empty_observed_means_all_adds() {
 
     assert_eq!(area_changes(&changes, Area::Packages).len(), 1); // firefox add
     assert_eq!(area_changes(&changes, Area::Sysctl).len(), 1);
+    assert_eq!(area_changes(&changes, Area::Hostname).len(), 1); // unobservable -> change
     assert_eq!(area_changes(&changes, Area::Loader).len(), 1);
     assert_eq!(area_changes(&changes, Area::Zfs).len(), 1); // dataset create
     assert_eq!(area_changes(&changes, Area::Firewall).len(), 1); // unknown -> re-apply
@@ -261,17 +272,27 @@ fn plan_step_order_is_fixed() {
     let tmp = temp_dir("plan");
     let loader_path = tmp.join("loader.conf");
     let pf_path = tmp.join("pf.rules");
+    let sysctl_path = tmp.join("sysctl.conf");
     let plan = build_plan(
         &cfg,
         &changes,
         "",
         loader_path.to_str().unwrap(),
         pf_path.to_str().unwrap(),
+        sysctl_path.to_str().unwrap(),
     );
     let names: Vec<&'static str> = plan.steps.iter().map(|s| s.name()).collect();
     assert_eq!(
         names,
-        vec!["sysctl", "packages", "zfs", "firewall", "loader", "domains(stub)"],
+        vec![
+            "hostname",
+            "sysctl",
+            "packages",
+            "zfs",
+            "firewall",
+            "loader",
+            "domains(stub)"
+        ],
         "step order must be deterministic"
     );
 }
@@ -284,12 +305,14 @@ fn apply_happy_path_takes_safety_nets_then_steps() {
     let tmp = temp_dir("apply");
     let loader_path = tmp.join("loader.conf");
     let pf_path = tmp.join("pf.rules");
+    let sysctl_path = tmp.join("sysctl.conf");
     let plan = build_plan(
         &cfg,
         &changes,
         "",
         loader_path.to_str().unwrap(),
         pf_path.to_str().unwrap(),
+        sysctl_path.to_str().unwrap(),
     );
 
     let mut ex = Recording::new();
@@ -303,7 +326,13 @@ fn apply_happy_path_takes_safety_nets_then_steps() {
     assert_eq!(ex.log[1][1], "snapshot");
     assert_eq!(ex.log[1][3], format!("zroot@{}", plan.pre_snapshot));
 
-    // sysctl before packages
+    // hostname before sysctl, sysctl before packages (review finding M12:
+    // hostname is now applied and sysctl values are persisted).
+    let host_idx = ex
+        .log
+        .iter()
+        .position(|a| a[0] == "hostname")
+        .expect("hostname command ran");
     let sys_idx = ex
         .log
         .iter()
@@ -314,6 +343,7 @@ fn apply_happy_path_takes_safety_nets_then_steps() {
         .iter()
         .position(|a| a[0] == "pkg" && a[1] == "install")
         .expect("pkg install ran");
+    assert!(host_idx < sys_idx, "hostname must run before sysctl");
     assert!(sys_idx < pkg_idx, "sysctl must run before packages");
 
     // zfs create -p for the absent dataset (empty observed => create, not set)
@@ -325,12 +355,46 @@ fn apply_happy_path_takes_safety_nets_then_steps() {
     assert_eq!(ex.log[zfs_create_idx][2], "-p");
     assert_eq!(ex.log[zfs_create_idx][3], "zroot/home");
 
-    // pfctl -f on the managed file
-    assert!(ex.log.iter().any(|a| a[0] == "pfctl" && a[2] == pf_path.to_str().unwrap()));
+    // Firewall: validate BEFORE load (pfctl -n on the .next file), then load.
+    assert!(ex
+        .log
+        .iter()
+        .any(|a| a[0] == "pfctl" && a[1] == "-n" && a[3].ends_with("pf.rules.next")));
+    assert!(ex
+        .log
+        .iter()
+        .any(|a| a[0] == "pfctl" && a[1] == "-f" && a[2] == pf_path.to_str().unwrap()));
+    // Boot wiring present (review finding M12).
+    assert!(ex.log.iter().any(|a| a[0] == "sysrc" && a[1] == "pf_enable=YES"));
+    assert!(ex
+        .log
+        .iter()
+        .any(|a| a[0] == "sysrc"
+            && a[1] == format!("pf_rules={}", pf_path.to_str().unwrap())));
 
-    // loader file actually written with the merged content
-    let written = std::fs::read_to_string(&loader_path).expect("loader file written");
-    assert!(written.contains("zfs_load=YES"));
+    // Every file write went through the executor (review finding H6): the
+    // loader merge, the persisted sysctl.conf, and the pf rules (as .next).
+    let written_paths: Vec<&str> = ex.writes.iter().map(|(p, _)| p.as_str()).collect();
+    assert!(
+        written_paths
+            .iter()
+            .any(|p| p.ends_with("loader.conf")),
+        "loader file written via executor: {written_paths:?}"
+    );
+    assert!(
+        written_paths.iter().any(|p| p.ends_with("sysctl.conf")),
+        "sysctl persistence written via executor: {written_paths:?}"
+    );
+    assert!(
+        written_paths.iter().any(|p| p.ends_with("pf.rules.next")),
+        "pf rules staged as .next via executor: {written_paths:?}"
+    );
+    let written_loader = ex
+        .writes
+        .iter()
+        .find(|(p, _)| p.ends_with("loader.conf"))
+        .expect("loader write");
+    assert!(written_loader.1.contains("zfs_load=YES"));
 
     // journal record shape
     assert_eq!(record.steps[0].step, "pre-apply-safety-net");
@@ -357,6 +421,7 @@ fn apply_zfs_property_drift_runs_zfs_set() {
         "",
         tmp.join("loader.conf").to_str().unwrap(),
         tmp.join("pf.rules").to_str().unwrap(),
+        tmp.join("sysctl.conf").to_str().unwrap(),
     );
     assert_eq!(plan.steps.len(), 1);
 
@@ -383,6 +448,7 @@ fn apply_failure_aborts_and_carries_partial_journal() {
         "",
         tmp.join("loader.conf").to_str().unwrap(),
         tmp.join("pf.rules").to_str().unwrap(),
+        tmp.join("sysctl.conf").to_str().unwrap(),
     );
 
     let mut ex = Recording::failing_on("install"); // kill the packages step
@@ -402,6 +468,9 @@ fn apply_failure_aborts_and_carries_partial_journal() {
         .iter()
         .take(failed_idx)
         .any(|a| a[0] == "sysctl"), "sysctl step precedes packages");
+    // Nothing past the failure: no pfctl, no loader write.
+    assert!(!ex.log.iter().any(|a| a[0] == "pfctl"));
+    assert!(!ex.writes.iter().any(|(p, _)| p.ends_with("loader.conf")));
 }
 
 #[test]
@@ -417,6 +486,7 @@ fn dry_plan_does_not_reference_constants_for_test_paths() {
         "",
         tmp.join("ld.conf").to_str().unwrap(),
         tmp.join("pf.rules").to_str().unwrap(),
+        tmp.join("sysctl.conf").to_str().unwrap(),
     );
     for s in &plan.steps {
         if let voidctl::apply::PlannedStep::Firewall { pf_file, .. } = s {
@@ -478,6 +548,44 @@ fn merge_loader_is_idempotent() {
     let (second, c2) = merge_loader_conf(&first, &desired);
     assert_eq!(first, second, "second merge must not change the text");
     assert_eq!(c2, 0);
+}
+
+/// Review finding H7: the applied rules file must converge — the desired
+/// hash (rules joined with '\n', no trailing newline, as DesiredState
+/// computes it) and the observed hash (managed file text canonicalized the
+/// way collect_live_state does it) must be equal for the file we write AND
+/// for a hand-written file without a trailing newline.
+#[test]
+fn firewall_hash_converges_after_apply() {
+    let rules = vec!["block in log".to_string(), "pass out keep state".to_string()];
+    let desired_sha =
+        voidctl::state::sha256_hex(rules.join("\n").as_bytes());
+    for text in [
+        freebsd::canonical_rules_file_text(&rules), // as apply writes it
+        rules.join("\n"),                           // hand-made, no trailing \n
+    ] {
+        let observed_sha =
+            voidctl::state::sha256_hex(freebsd::canonicalize_rules_text(&text).as_bytes());
+        assert_eq!(desired_sha, observed_sha, "hash must converge for {text:?");
+    }
+}
+
+/// Review finding M13: quoted values parse the same as bare ones, and
+/// values with spaces round-trip through quoting.
+#[test]
+fn loader_quoting_roundtrips() {
+    let m = freebsd::parse_loader_conf("a=YES\nb=\"YES\"\nc=\"two words\"\n");
+    assert_eq!(m.get("a").map(String::as_str), Some("YES"));
+    assert_eq!(m.get("b").map(String::as_str), Some("YES"), "quotes stripped");
+    assert_eq!(m.get("c").map(String::as_str), Some("two words"));
+    assert_eq!(freebsd::format_loader_value("YES"), "YES");
+    assert_eq!(freebsd::format_loader_value("two words"), "\"two words\"");
+    // Round-trip: format then parse must give the original value back.
+    let formatted = freebsd::format_loader_value("a \"quoted\" value");
+    assert_eq!(
+        freebsd::unquote_loader_value(&formatted),
+        "a \"quoted\" value"
+    );
 }
 
 // ---------------------------------------------------------------- live parse helpers
