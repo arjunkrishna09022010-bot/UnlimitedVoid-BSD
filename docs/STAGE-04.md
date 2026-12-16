@@ -75,7 +75,7 @@ Binary smoke runs (Linux): `void-update status --state-dir <empty>` → friendly
 
 ## 3. FreeBSD verification checklist (run on a 14.x host or VM — test machines only)
 
-1. `sh -n release/overlay/etc/rc.d/void-healthcheck` on FreeBSD (its /bin/sh differs from bash); then `cargo test --workspace` there (expect 80/80).
+1. `sh -n release/overlay/etc/rc.d/void-healthcheck` on FreeBSD (its /bin/sh differs from bash); then `cargo test --workspace` there (expect 80/80). Note: the rc script is stored mode 644 in git (the GitHub push API cannot set the executable bit) — install it with `install -m 555` so rc(8)/rc.subr can invoke it directly; the scripted install (Stage 1 overlay) must do the same when it lands.
 2. `bectl list` — confirm column headers and the Active-column flag letters. If the active marker is not 'N' (e.g. it is 'NR' only for mounted, or 'T' means temporary), update `parse_bectl_list` accordingly. **This gates everything.**
 3. `bectl mount <name>` — confirm the bare absolute mountpoint is printed on stdout. If the output is decorated, fix the mountpoint extraction in `orchestrate::prepare`.
 4. **`bectl activate -t <name>` — confirm the `-t` one-shot flag exists and what it does.** This is the blueprint's core assumption. If `-t` does not exist: STOP; redesign with `nextboot.conf` or two-boot semantics and document it in STAGE-04 §8 before any real use.
