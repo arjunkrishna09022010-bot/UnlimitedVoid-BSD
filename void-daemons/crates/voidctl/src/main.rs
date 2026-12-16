@@ -10,7 +10,8 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use void_config::{parse, SystemConfig};
 use voidctl::apply::{
-    build_plan, print_plan, read_journal, run_apply, write_journal, DryRunExecutor, Executor,
+    build_plan, print_plan, read_journal, run_apply, write_journal, ApplyRecord, DryRunExecutor,
+    Executor,
 };
 use voidctl::diff::diff;
 use voidctl::freebsd::{self, host_is_freebsd};
@@ -69,7 +70,20 @@ enum Commands {
     Rollback {
         #[arg(long)]
         journal: Option<PathBuf>,
+        /// List every stored per-run journal instead of the latest one
+        #[arg(long)]
+        list: bool,
         /// Actually activate the pre-apply boot environment (FreeBSD only)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Prune old pre-apply boot environments, pool snapshots and journals
+    /// (review finding M15: uv-apply-* artifacts accumulated forever)
+    Gc {
+        /// How many recent uv-apply-* generations to keep
+        #[arg(long, default_value = "3")]
+        keep: usize,
+        /// Execute the deletions (without this: plan only)
         #[arg(long)]
         yes: bool,
     },
@@ -91,7 +105,14 @@ fn main() {
             live,
             dry_run,
         } => cmd_apply(&file, state, live, dry_run),
-        Commands::Rollback { journal, yes } => cmd_rollback(journal, yes),
+        Commands::Rollback { journal, list, yes } => {
+            if list {
+                cmd_journal_list()
+            } else {
+                cmd_rollback(journal, yes)
+            }
+        }
+        Commands::Gc { keep, yes } => cmd_gc(keep, yes),
     };
     std::process::exit(code);
 }
@@ -227,6 +248,7 @@ fn cmd_apply(file: &PathBuf, state: Option<PathBuf>, live: bool, dry_run: bool) 
         &loader_text,
         freebsd::DEFAULT_LOADER_CONF,
         freebsd::PF_RULES_FILE,
+        freebsd::SYSCTL_CONF,
     );
     print_plan(&plan);
     if let Some(n) = loader_note {
@@ -238,17 +260,38 @@ fn cmd_apply(file: &PathBuf, state: Option<PathBuf>, live: bool, dry_run: bool) 
         return 0;
     }
 
+    // Review finding L16: real applies mutate the system and need root.
+    if let Err(e) = freebsd::require_root(false) {
+        eprintln!("voidctl apply: {e}");
+        return 1;
+    }
+
+    // Review finding H6 honesty rule: on a non-FreeBSD host the executor
+    // falls back to printing only; SAY so instead of printing "apply
+    // complete" over a no-op.
     let mut ex: Box<dyn Executor> = if host_is_freebsd() {
         Box::new(freebsd::real_executor())
     } else {
+        eprintln!(
+            "voidctl: WARNING: this host is not FreeBSD — running in DRY-RUN \
+             fallback; NOTHING will be modified"
+        );
         Box::new(DryRunExecutor)
     };
 
     match run_apply(&plan, &mut *ex) {
         Ok(record) => {
             let journal = PathBuf::from(freebsd::JOURNAL_PATH);
-            match write_journal(&journal, &record) {
-                Ok(()) => {
+            let per_run = per_run_journal_path(&record);
+            let mut jerr = None;
+            if let Err(e) = write_journal(&journal, &record) {
+                jerr = Some(e);
+            }
+            if let Err(e) = write_journal(&per_run, &record) {
+                jerr = Some(e);
+            }
+            match jerr {
+                None => {
                     println!(
                         "apply complete: {} step(s); journal: {}",
                         record.steps.len(),
@@ -257,15 +300,14 @@ fn cmd_apply(file: &PathBuf, state: Option<PathBuf>, live: bool, dry_run: bool) 
                     if record.steps.iter().any(|s| s.step == "loader") {
                         println!("NOTE: loader.conf changes take effect after reboot");
                     }
-                    if record.steps.iter().any(|s| s.step == "sysctl") {
-                        println!(
-                            "NOTE: sysctl changes are runtime-only in this stage; \
-                             persistence via /etc/sysctl.conf lands in a later stage"
-                        );
-                    }
+                    println!(
+                        "NOTE: pre-apply artifacts ({}, snapshot {}@{}) are pruned by \
+                         `voidctl gc`",
+                        record.pre_be, record.pool, record.pre_snapshot
+                    );
                     0
                 }
-                Err(e) => {
+                Some(e) => {
                     eprintln!("apply ran OK but journaling failed: {e}");
                     2
                 }
@@ -289,13 +331,193 @@ fn cmd_apply(file: &PathBuf, state: Option<PathBuf>, live: bool, dry_run: bool) 
     }
 }
 
+fn per_run_journal_path(record: &ApplyRecord) -> PathBuf {
+    PathBuf::from(freebsd::JOURNAL_DIR).join(format!("apply-{}.json", record.unix_ts))
+}
+
+/// `voidctl rollback --list`: every per-run journal on disk, newest first.
+fn cmd_journal_list() -> i32 {
+    let dir = PathBuf::from(freebsd::JOURNAL_DIR);
+    let mut found = false;
+    let mut entries: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("apply-"))
+                    .unwrap_or(false)
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    entries.sort();
+    entries.reverse();
+    for p in entries {
+        match read_journal(&p) {
+            Ok(r) => {
+                found = true;
+                println!(
+                    "{}  ts={}  pre_be={}  steps={}",
+                    p.display(),
+                    r.unix_ts,
+                    r.pre_be,
+                    r.steps.len()
+                );
+            }
+            Err(e) => eprintln!("{}: unreadable ({e})", p.display()),
+        }
+    }
+    if !found {
+        println!("no per-run journals under {}", dir.display());
+    }
+    0
+}
+
+/// `voidctl gc`: prune old pre-apply safety nets. Review finding M15: the
+/// uv-apply-* boot environments, pool snapshots and journals accumulated
+/// forever — void-snap correctly treats the names as foreign and keeps them,
+/// so their OWNER prunes them. Default is plan-only; --yes on a FreeBSD host
+/// with root actually deletes. UNVERIFIED(L1): bectl destroy, `zfs destroy
+/// -r pool@name` (verify both on 14.x).
+fn cmd_gc(keep: usize, yes: bool) -> i32 {
+    if keep == 0 {
+        eprintln!("voidctl gc: --keep must be >= 1");
+        return 1;
+    }
+    if yes {
+        if !host_is_freebsd() {
+            eprintln!("refusing: --yes requires a FreeBSD host");
+            return 3;
+        }
+        if let Err(e) = freebsd::require_root(false) {
+            eprintln!("voidctl gc: {e}");
+            return 3;
+        }
+    }
+
+    // 1. Old pre-apply boot environments.
+    let mut ex = freebsd::real_executor();
+    let be_out = match ex.run(&["bectl".to_string(), "list".to_string()]) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("voidctl gc: cannot list boot environments: {e}");
+            return 1;
+        }
+    };
+    let mut be_names: Vec<String> = be_out
+        .lines()
+        .skip(1) // header
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .filter(|n| {
+            n.starts_with("uv-apply-")
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .collect();
+    // Names carry a fixed-width unix timestamp: lexicographic == numeric.
+    be_names.sort();
+    be_names.reverse();
+    let be_kill: Vec<String> = be_names.iter().skip(keep).cloned().collect();
+
+    // 2. Old pre-apply pool snapshot generations.
+    let pool = match load_config(&PathBuf::from(DEFAULT_CONFIG_PATH)) {
+        Ok(c) => c.zfs.pool,
+        Err(_) => "zroot".to_string(),
+    };
+    let mut snap_names: Vec<String> = Vec::new();
+    if let Ok(out) = ex.run(&freebsd::zfs_list_all_snapshots()) {
+        for line in out.lines() {
+            let full = line.trim();
+            if let Some((ds, short)) = full.rsplit_once('@') {
+                if ds == pool && short.starts_with("uv-apply-") {
+                    snap_names.push(short.to_string());
+                }
+            }
+        }
+    }
+    snap_names.sort();
+    snap_names.dedup();
+    snap_names.reverse();
+    let snap_kill: Vec<String> = snap_names.iter().skip(keep).cloned().collect();
+
+    // 3. Old per-run journals.
+    let mut journal_kill: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(freebsd::JOURNAL_DIR) {
+        let mut files: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("apply-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        files.reverse();
+        journal_kill = files.into_iter().skip(keep).collect();
+    }
+
+    println!(
+        "gc plan: keep newest {keep}; BEs to destroy: {}; snapshot generations: {}; journals: {}",
+        be_kill.len(),
+        snap_kill.len(),
+        journal_kill.len()
+    );
+    for n in &be_kill {
+        println!("  destroy BE   {n}");
+    }
+    for n in &snap_kill {
+        println!("  destroy snap {pool}@{n} (-r)");
+    }
+    for p in &journal_kill {
+        println!("  delete journal {}", p.display());
+    }
+    if !yes {
+        println!("plan only; re-run with --yes to delete (FreeBSD + root)");
+        return 0;
+    }
+
+    let mut failures = 0;
+    for n in &be_kill {
+        let argv = freebsd::bectl_destroy(n);
+        if let Err(e) = ex.run(&argv) {
+            eprintln!("bectl destroy {n} failed: {e}");
+            failures += 1;
+        } else {
+            println!("destroyed BE {n}");
+        }
+    }
+    for n in &snap_kill {
+        let argv = freebsd::zfs_destroy_snapshot_recursive(&pool, n);
+        if let Err(e) = ex.run(&argv) {
+            eprintln!("zfs destroy -r {pool}@{n} failed: {e}");
+            failures += 1;
+        } else {
+            println!("destroyed snapshot generation {pool}@{n}");
+        }
+    }
+    for p in &journal_kill {
+        if let Err(e) = std::fs::remove_file(p) {
+            eprintln!("cannot remove {}: {e}", p.display());
+            failures += 1;
+        }
+    }
+    if failures == 0 {
+        0
+    } else {
+        2
+    }
+}
+
 fn cmd_rollback(journal: Option<PathBuf>, yes: bool) -> i32 {
     let path = journal.unwrap_or_else(|| PathBuf::from(freebsd::JOURNAL_PATH));
     let record = match read_journal(&path) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no apply journal available: {e}");
-            eprintln!("(nothing has been applied by voidctl yet, or the journal was deleted)");
+            eprintln!(
+                "(nothing has been applied by voidctl yet, or the journal was deleted; \
+                 `voidctl rollback --list` shows stored journals)"
+            );
             return 1;
         }
     };
@@ -315,6 +537,11 @@ fn cmd_rollback(journal: Option<PathBuf>, yes: bool) -> i32 {
     }
     if !host_is_freebsd() {
         eprintln!("refusing: --yes requires a FreeBSD host");
+        return 3;
+    }
+    // Review finding L16: mutating rollback needs root.
+    if let Err(e) = freebsd::require_root(false) {
+        eprintln!("voidctl rollback: {e}");
         return 3;
     }
     let mut ex = freebsd::real_executor();
