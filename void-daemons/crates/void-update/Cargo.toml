@@ -1,7 +1,8 @@
 [package]
 name = "void-update"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 description = "Safe-update state machine for UnlimitedVoid BSD (blueprint Stage 4): candidate boot environment + boot-time health gate"
 
 [dependencies]

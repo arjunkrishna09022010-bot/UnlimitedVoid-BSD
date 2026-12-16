@@ -1,7 +1,8 @@
 [package]
 name = "void-snap"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 description = "Scheduled ZFS snapshots, retention, zero-copy clones and resumable replication for UnlimitedVoid BSD (Stage 3)"
 
 [dependencies]

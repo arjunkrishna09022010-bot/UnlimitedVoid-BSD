@@ -8,6 +8,13 @@
 resolver = "2"
 members = ["crates/void-config", "crates/voidctl", "crates/void-snap", "crates/void-update"]
 
+[workspace.package]
+edition = "2021"
+# Minimum supported Rust. The committed Cargo.lock pins dependency versions
+# that build with this toolchain; review finding L17 (a bare `cargo test`
+# resolved newest deps needing edition 2024 and failed on Rust 1.75).
+rust-version = "1.75"
+
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
