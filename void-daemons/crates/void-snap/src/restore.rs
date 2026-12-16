@@ -35,6 +35,40 @@ pub fn default_restore_mountpoint() -> String {
     )
 }
 
+/// Mountpoints that must never be used as a restore target (review finding
+/// M15: any absolute path was accepted, including /). A clone mounted over a
+/// system directory would shadow live system files — exactly the class of
+/// accident this module exists to prevent.
+const FORBIDDEN_MOUNTPOINTS: [&str; 17] = [
+    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/libexec",
+    "/media", "/mnt", "/proc", "/root", "/sbin", "/sys", "/tmp", "/usr",
+    "/var",
+];
+
+fn valid_restore_mountpoint(mp: &str) -> Result<(), String> {
+    if !mp.starts_with('/') {
+        return Err(format!("mountpoint {mp:?} must be an absolute path"));
+    }
+    if mp.split_whitespace().count() != 1 {
+        return Err(format!("mountpoint {mp:?} must not contain whitespace"));
+    }
+    if FORBIDDEN_MOUNTPOINTS.contains(&mp) {
+        return Err(format!(
+            "mountpoint {mp:?} is a system path; restores must go under a dedicated \\
+             directory (default: /uv-restore/<ts>)"
+        ));
+    }
+    if mp.split('/').any(|c| c == "..") {
+        return Err(format!("mountpoint {mp:?} must not contain '..'"));
+    }
+    if mp.matches('/').count() < 2 {
+        return Err(format!(
+            "mountpoint {mp:?} must be at least two levels deep (e.g. /uv-restore/<ts>)"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate inputs and build the argv sequence.
 pub fn plan_restore(
     snapshot_full: &str,
@@ -49,7 +83,7 @@ pub fn plan_restore(
     }
     if target == origin {
         return Err(format!(
-            "clone target {target:?} must differ from the origin dataset {origin:?} — \
+            "clone target {target:?} must differ from the origin dataset {origin:?} — \\
              cloning over the origin is how live data gets destroyed"
         ));
     }
@@ -58,12 +92,7 @@ pub fn plan_restore(
             "clone target {target:?} must not contain '@' or '#' (it is a filesystem name)"
         ));
     }
-    if !mountpoint.starts_with('/') {
-        return Err(format!("mountpoint {mountpoint:?} must be an absolute path"));
-    }
-    if mountpoint.split_whitespace().count() != 1 {
-        return Err(format!("mountpoint {mountpoint:?} must not contain whitespace"));
-    }
+    valid_restore_mountpoint(mountpoint)?;
     Ok(RestorePlan {
         snapshot_full: snapshot_full.to_string(),
         target: target.to_string(),
@@ -93,7 +122,7 @@ pub fn execute_restore(plan: &RestorePlan, exec: &dyn Executor) -> Result<(), St
         exec.run(argv)?.require(label)?;
     }
     println!(
-        "restore mounted. Old files are under {}. The LIVE dataset was never touched. \
+        "restore mounted. Old files are under {}. The LIVE dataset was never touched. \\
          When finished, remove the clone yourself:\n  zfs unmount {mp} && zfs destroy {t}",
         plan.mountpoint,
         mp = plan.mountpoint,
@@ -115,6 +144,21 @@ mod tests {
         assert!(plan_restore("zroot/home@s1", "zroot/restore", "relative").is_err());
         assert!(plan_restore("zroot/home@s1", "zroot/restore", "/mp with space").is_err());
         assert!(plan_restore("zroot/home@s1", "zroot/restore", "/uv-restore/x").is_ok());
+    }
+
+    /// Review finding M15: system paths must be refused as restore
+    /// mountpoints.
+    #[test]
+    fn system_mountpoints_are_refused() {
+        for mp in ["/", "/etc", "/usr", "/var", "/tmp", "/home", "/root", "/boot"] {
+            assert!(
+                plan_restore("zroot/home@s1", "zroot/restore", mp).is_err(),
+                "{mp} must be refused"
+            );
+        }
+        assert!(plan_restore("zroot/home@s1", "zroot/restore", "/etc/../somewhere").is_err());
+        assert!(plan_restore("zroot/home@s1", "zroot/restore", "/single").is_err());
+        assert!(plan_restore("zroot/home@s1", "zroot/restore", "/srv/restore/x").is_ok());
     }
 
     #[test]
@@ -166,7 +210,7 @@ mod tests {
         // live dataset.
         for argv in &calls {
             for word in argv {
-                assert!(word != "rollback" && word != "destroy", "argv={argv:?}");
+                assert!(word != "rollback" && word != "destroy", "argv={argv:?");
             }
         }
     }

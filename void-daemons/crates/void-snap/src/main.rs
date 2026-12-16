@@ -92,6 +92,10 @@ enum Commands {
     Send {
         #[arg(long)]
         snapshot: String,
+        /// Send an INCREMENTAL stream from this earlier snapshot of the SAME
+        /// dataset (zfs send -I) instead of a full stream
+        #[arg(long)]
+        from: Option<String>,
         #[arg(long)]
         to: String,
         /// Resume an interrupted ssh:// receive instead of a fresh send
@@ -141,10 +145,13 @@ fn main() {
         ),
         Commands::Send {
             snapshot,
+            from,
             to,
             resume_token,
-        } => cmd_send(&RealExecutor, Some(snapshot.as_str()), &to, resume_token),
-        Commands::Resume { token, to } => cmd_send(&RealExecutor, None, &to, Some(token)),
+        } => cmd_send(&RealExecutor, Some(snapshot.as_str()), &to, resume_token, from),
+        Commands::Resume { token, to } => {
+            cmd_send(&RealExecutor, None, &to, Some(token), None)
+        }
         Commands::ResumeToken { dataset } => cmd_resume_token(&RealExecutor, &dataset),
     };
     std::process::exit(code);
@@ -199,7 +206,7 @@ fn execute_deletes(exec: &dyn Executor, plan: &PrunePlan) -> Result<(), i32> {
         if parse_snapshot_name_with(&rec.short, void_snap::SNAP_PREFIX).is_none() {
             return Err(bail(
                 &format!(
-                    "internal safety check failed: {} is not a void-snap name; \
+                    "internal safety check failed: {} is not a void-snap name; \\
                      refusing to delete",
                     rec.full
                 ),
@@ -399,6 +406,7 @@ fn cmd_send(
     snapshot: Option<&str>,
     to: &str,
     resume_token: Option<String>,
+    incremental_from: Option<String>,
 ) -> i32 {
     if let Err(e) = RealExecutor::gate("replicate a snapshot") {
         return bail(&e, 3);
@@ -407,7 +415,12 @@ fn cmd_send(
         Ok(t) => t,
         Err(e) => return bail(&e, 1),
     };
-    let plan = match plan_send(snapshot, &target, resume_token.as_deref()) {
+    let plan = match plan_send(
+        snapshot,
+        &target,
+        resume_token.as_deref(),
+        incremental_from.as_deref(),
+    ) {
         Ok(p) => p,
         Err(e) => return bail(&e, 1),
     };

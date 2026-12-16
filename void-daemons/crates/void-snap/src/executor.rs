@@ -108,8 +108,20 @@ impl Executor for RealExecutor {
         if argv.is_empty() {
             return Err("internal error: empty argv".to_string());
         }
-        let file = std::fs::File::create(path)
-            .map_err(|e| format!("cannot create target file {path:?}: {e}"))?;
+        // Review finding M15: File::create silently TRUNCATES an existing
+        // file — a re-run could destroy a previous (possibly complete) stream
+        // without warning. Refuse instead; the operator deletes deliberately.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => format!(
+                    "refusing to overwrite existing stream file {path:?}: delete it first \
+                     (a previous full or partial stream may be there)"
+                ),
+                _ => format!("cannot create target file {path:?}: {e}"),
+            })?;
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).stdout(Stdio::from(file));
         let status = cmd
