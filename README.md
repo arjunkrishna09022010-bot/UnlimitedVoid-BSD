@@ -155,10 +155,13 @@ Every major claim in the project carries a level — L0 speculation, L1 planned/
 | `release/` | Stage 1 release build configuration (make.conf, src.conf, release config) |
 | `release/overlay/` | Test-installer overlay injected into the ISO (rc.local hook + scripted install) |
 | `tests/` | ISO injection script and the QEMU/OVMF Stage 1 acceptance test |
+| `void-daemons/` | Stage 2 Cargo workspace: `void-config` (system.toml schema + validation) and `voidctl` (declarative diff/apply/rollback CLI) |
 | [`docs/STAGE-01.md`](docs/STAGE-01.md) | Stage 1 report: verification checklist, unverified assumptions, failure modes, red-team findings, evidence levels |
+| [`docs/STAGE-02.md`](docs/STAGE-02.md) | Stage 2 report: voidctl design, executed test results, FreeBSD verification checklist, unverified assumptions |
 | `README.md` | This file |
 
 ## Build progress
 
 - **Stage 1 (installer + ZFS layout): files committed December 2026 — nothing executed yet, everything L1/L2.** See [`docs/STAGE-01.md`](docs/STAGE-01.md) for the verification checklist to run on a FreeBSD 14.x build host.
-- Next gate: run the checklist in a QEMU/OVMF VM until `UV-STAGE1-TEST-PASS`; only then promote Stage 1 claims to L3 and start Stage 2 (`voidctl` + `system.toml`).
+- **Stage 2 (declarative configuration, `voidctl` + `system.toml`): files committed December 2026.** The pure-Rust parts (schema, validation, diff engine, apply orchestration, loader merge, journal) are executed and green: 37/37 tests plus CLI smoke tests ran on the Linux host toolchain (Rust 1.100.1, `cargo test` 2026-12-16, re-verified from the pushed commit). Every FreeBSD-facing command (`pkg`, `sysctl`, `zfs`, `bectl`, `pfctl`) is generated but still unverified on FreeBSD and remains L1/L2 — see [`docs/STAGE-02.md`](docs/STAGE-02.md) for the checklist and the unverified-assumptions table.
+- Stage 2 gate to L3: run the STAGE-02 checklist on a FreeBSD 14.x host/VM (live diff against a real machine, `--dry-run` apply, one real apply with a deliberate mid-run failure, then `voidctl rollback`). Stage 1 still gates everything else: `UV-STAGE1-TEST-PASS` must exist before Stage 3.
