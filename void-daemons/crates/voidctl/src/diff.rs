@@ -9,6 +9,7 @@ use std::fmt;
 pub enum Area {
     Packages,
     Sysctl,
+    Hostname,
     Loader,
     Zfs,
     Firewall,
@@ -20,10 +21,11 @@ impl Area {
         match self {
             Area::Packages => 0,
             Area::Sysctl => 1,
-            Area::Loader => 2,
-            Area::Zfs => 3,
-            Area::Firewall => 4,
-            Area::Domains => 5,
+            Area::Hostname => 2,
+            Area::Loader => 3,
+            Area::Zfs => 4,
+            Area::Firewall => 5,
+            Area::Domains => 6,
         }
     }
 }
@@ -33,6 +35,7 @@ impl fmt::Display for Area {
         let s = match self {
             Area::Packages => "packages",
             Area::Sysctl => "sysctl",
+            Area::Hostname => "hostname",
             Area::Loader => "loader",
             Area::Zfs => "zfs",
             Area::Firewall => "firewall",
@@ -81,9 +84,37 @@ pub struct PlannedChange {
 }
 
 /// Compare desired vs observed. Output is deterministically ordered:
-/// by area (Packages, Sysctl, Loader, Zfs, Firewall, Domains), then target.
+/// by area (Packages, Sysctl, Hostname, Loader, Zfs, Firewall, Domains),
+/// then target.
 pub fn diff(desired: &DesiredState, observed: &ObservedState) -> Vec<PlannedChange> {
     let mut out: Vec<PlannedChange> = Vec::new();
+
+    // Hostname (review finding M12: it was validated but never applied or
+    // compared). One Modify change covers runtime + sysrc persistence.
+    {
+        let want = &desired.hostname;
+        match &observed.hostname {
+            None => out.push(PlannedChange {
+                area: Area::Hostname,
+                kind: ChangeKind::Modify,
+                target: "hostname".to_string(),
+                dataset: None,
+                current: None,
+                desired: Some(want.clone()),
+                note: Some("current hostname not observable".to_string()),
+            }),
+            Some(cur) if cur != want => out.push(PlannedChange {
+                area: Area::Hostname,
+                kind: ChangeKind::Modify,
+                target: "hostname".to_string(),
+                dataset: None,
+                current: Some(cur.clone()),
+                desired: Some(want.clone()),
+                note: None,
+            }),
+            _ => {}
+        }
+    }
 
     // Packages: only the two declared lists are managed. Anything else on the
     // machine is unmanaged and is never reported as drift.

@@ -14,6 +14,8 @@ pub struct ObservedState {
     #[serde(default)]
     pub sysctl: BTreeMap<String, String>,
     #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
     pub loader: BTreeMap<String, String>,
     /// dataset -> property -> value (only the properties voidctl manages)
     #[serde(default)]
@@ -44,9 +46,15 @@ pub struct DesiredState {
     pub packages_install: BTreeSet<String>,
     pub packages_remove: BTreeSet<String>,
     pub sysctl: BTreeMap<String, String>,
+    /// The declared hostname (applied at runtime and persisted via sysrc —
+    /// review finding M12: previously validated but never applied).
+    pub hostname: String,
     pub loader: BTreeMap<String, String>,
     pub zfs_datasets: BTreeMap<String, BTreeMap<String, String>>,
-    /// SHA-256 of the desired ruleset text (rules joined with '\n').
+    /// SHA-256 of the desired ruleset text (rules joined with '\n', no
+    /// trailing newline). collect_live_state canonicalizes the managed file
+    /// to the same form before hashing, so an applied ruleset converges
+    /// (review finding H7).
     /// None = firewall unmanaged, voidctl must not touch pf at all.
     pub pf_rules_sha256: Option<String>,
     pub domains: BTreeMap<String, DesiredDomain>,
@@ -73,6 +81,7 @@ impl DesiredState {
             packages_install: cfg.packages.install.iter().cloned().collect(),
             packages_remove: cfg.packages.remove.iter().cloned().collect(),
             sysctl: cfg.sysctl.clone(),
+            hostname: cfg.system.hostname.clone(),
             loader: cfg.loader.clone(),
             zfs_datasets: cfg.zfs.datasets.clone(),
             pf_rules_sha256,
