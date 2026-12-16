@@ -20,10 +20,12 @@ use std::fmt;
 use std::path::Path;
 use void_config::SystemConfig;
 
-/// Fixed step order: runtime-soft first (sysctl), then packages, then ZFS
-/// properties, then firewall (atomic `pfctl -f`), then loader.conf (takes
-/// effect next boot), then the explicit stubs.
-pub const STEP_ORDER: [Area; 6] = [
+/// Fixed step order: hostname (identity, cheap, first), runtime-soft next
+/// (sysctl), then packages, then ZFS properties, then firewall (validated +
+/// atomic `pfctl -f`), then loader.conf (takes effect next boot), then the
+/// explicit stubs.
+pub const STEP_ORDER: [Area; 7] = [
+    Area::Hostname,
     Area::Sysctl,
     Area::Packages,
     Area::Zfs,
@@ -34,8 +36,12 @@ pub const STEP_ORDER: [Area; 6] = [
 
 #[derive(Debug, Clone)]
 pub enum PlannedStep {
+    Hostname {
+        name: String,
+    },
     Sysctl {
         sets: Vec<(String, String)>,
+        conf_path: String,
     },
     Packages {
         install: Vec<String>,
@@ -66,6 +72,7 @@ pub enum PlannedStep {
 impl PlannedStep {
     pub fn name(&self) -> &'static str {
         match self {
+            PlannedStep::Hostname { .. } => "hostname",
             PlannedStep::Sysctl { .. } => "sysctl",
             PlannedStep::Packages { .. } => "packages",
             PlannedStep::Zfs { .. } => "zfs",
@@ -123,12 +130,19 @@ impl fmt::Display for ApplyFailure {
     }
 }
 
-/// Abstraction over "run one command". Implementations:
-/// - RealExecutor: actually execs, refuses non-FreeBSD hosts.
-/// - DryRunExecutor: prints the command, executes nothing.
+/// Abstraction over the world. Implementations:
+/// - RealExecutor: actually execs/writes, refuses non-FreeBSD hosts.
+/// - DryRunExecutor: prints commands and writes, executes nothing.
 /// - (tests) RecordingExecutor: logs and can simulate failures.
+///
+/// Review finding H6: the firewall and loader steps used to call
+/// std::fs::write DIRECTLY, bypassing the executor — so `voidctl apply`
+/// on a non-FreeBSD host really wrote /boot/loader.conf and pf.rules and
+/// then printed "apply complete". Every side effect must go through here.
 pub trait Executor {
     fn run(&mut self, argv: &[String]) -> Result<String, String>;
+    /// Write a file. The ONLY sanctioned way apply steps touch the disk.
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), String>;
 }
 
 pub struct RealExecutor;
@@ -159,6 +173,16 @@ impl Executor for RealExecutor {
             ))
         }
     }
+
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), String> {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(path, content).map_err(|e| format!("writing {path}: {e}"))
+    }
 }
 
 pub struct DryRunExecutor;
@@ -167,6 +191,11 @@ impl Executor for DryRunExecutor {
     fn run(&mut self, argv: &[String]) -> Result<String, String> {
         println!("dry-run: {}", argv.join(" "));
         Ok(String::new())
+    }
+
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), String> {
+        println!("dry-run: write {path} ({} bytes)", content.len());
+        Ok(())
     }
 }
 
@@ -177,10 +206,13 @@ pub fn unix_ts() -> u64 {
         .as_secs()
 }
 
-/// Merge desired key/values into current loader.conf(5) text.
+/// Merge desired key/values into current loader.conf(5)/sysctl.conf text.
 /// Preserves comments and unknown lines; updates managed keys in place;
 /// appends missing keys under a `voidctl` marker. Returns (new_text, changed).
-/// Pure function, unit-tested.
+/// Values are written via freebsd::format_loader_value (quoted when needed).
+/// Pure function, unit-tested. Used for BOTH loader.conf and sysctl.conf
+/// (same line format; review finding M12: sysctl values were runtime-only
+/// and never persisted).
 pub fn merge_loader_conf(
     current: &str,
     desired: &BTreeMap<String, String>,
@@ -198,7 +230,7 @@ pub fn merge_loader_conf(
         if let Some(eq) = line.find('=') {
             let key = line[..eq].trim().to_string();
             if let Some(v) = remaining.get(&key) {
-                let new_line = format!("{key}={v}");
+                let new_line = format!("{key}={}", fb::format_loader_value(v));
                 if new_line != line {
                     changed += 1;
                 }
@@ -213,7 +245,7 @@ pub fn merge_loader_conf(
     if !remaining.is_empty() {
         out_lines.push("# --- managed by voidctl (from /etc/unlimitedvoid/system.toml) ---".to_string());
         for (k, v) in &remaining {
-            out_lines.push(format!("{k}={v}"));
+            out_lines.push(format!("{k}={}", fb::format_loader_value(v)));
             changed += 1;
         }
     }
@@ -225,19 +257,22 @@ pub fn merge_loader_conf(
     (text, changed)
 }
 
-/// Build the apply plan from the diff. `loader_path`/`pf_file` are parameters
-/// (not constants) so tests can redirect file writes to temp dirs.
+/// Build the apply plan from the diff. `loader_path`/`pf_file`/
+/// `sysctl_conf_path` are parameters (not constants) so tests can redirect
+/// file writes to temp dirs.
 pub fn build_plan(
     cfg: &SystemConfig,
     changes: &[PlannedChange],
     loader_current: &str,
     loader_path: &str,
     pf_file: &str,
+    sysctl_conf_path: &str,
 ) -> ApplyPlan {
     let ts = unix_ts();
     let pre_be = format!("uv-apply-{ts}");
     let pre_snapshot = format!("uv-apply-{ts}");
 
+    let mut hostname_wanted: Option<String> = None;
     let mut sysctl_sets = Vec::new();
     let mut install = Vec::new();
     let mut remove = Vec::new();
@@ -249,6 +284,7 @@ pub fn build_plan(
 
     for c in changes {
         match (c.area, c.kind) {
+            (Area::Hostname, _) => hostname_wanted = Some(c.desired.clone().unwrap_or_default()),
             (Area::Sysctl, _) => {
                 if let Some(v) = &c.desired {
                     sysctl_sets.push((c.target.clone(), v.clone()));
@@ -275,8 +311,14 @@ pub fn build_plan(
 
     let mut steps: Vec<PlannedStep> = Vec::new();
 
+    if let Some(name) = hostname_wanted {
+        steps.push(PlannedStep::Hostname { name });
+    }
     if !sysctl_sets.is_empty() {
-        steps.push(PlannedStep::Sysctl { sets: sysctl_sets });
+        steps.push(PlannedStep::Sysctl {
+            sets: sysctl_sets,
+            conf_path: sysctl_conf_path.to_string(),
+        });
     }
     if !install.is_empty() || !remove.is_empty() {
         steps.push(PlannedStep::Packages { install, remove });
@@ -341,11 +383,15 @@ pub fn print_plan(plan: &ApplyPlan) {
     }
     for step in &plan.steps {
         match step {
-            PlannedStep::Sysctl { sets } => {
+            PlannedStep::Hostname { name } => {
+                println!("step hostname: set hostname to {name} (runtime + sysrc)");
+            }
+            PlannedStep::Sysctl { sets, conf_path } => {
                 println!("step sysctl:");
                 for (k, v) in sets {
                     println!("  sysctl {k}={v}");
                 }
+                println!("  persist to {conf_path} (re-applied at boot by rc.d/sysctl)");
             }
             PlannedStep::Packages { install, remove } => {
                 println!("step packages:");
@@ -367,7 +413,8 @@ pub fn print_plan(plan: &ApplyPlan) {
             }
             PlannedStep::Firewall { pf_file, .. } => {
                 println!(
-                    "step firewall: write rules to {pf_file}, then `pfctl -f {pf_file}`"
+                    "step firewall: validate (`pfctl -n`), atomically replace {pf_file}, \
+                     then `pfctl -f {pf_file}`; rc.conf wiring via sysrc (pf_enable, pf_rules)"
                 );
             }
             PlannedStep::Loader { path, .. } => {
@@ -383,25 +430,35 @@ pub fn print_plan(plan: &ApplyPlan) {
     }
 }
 
-fn write_pf_rules(path: &str, rules: &[String]) -> Result<(), String> {
-    if let Some(parent) = Path::new(path).parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
-    }
-    let mut text = rules.join("\n");
-    text.push('\n');
-    std::fs::write(path, text).map_err(|e| format!("writing {path}: {e}"))
-}
-
 /// Run one planned step through the executor. Returns number of changes
 /// applied. On command failure returns (error, argv-that-failed).
+/// EVERY disk write goes through ex.write_file (review finding H6: pf and
+/// loader used to write files directly, bypassing dry-run).
 fn run_step(step: &PlannedStep, ex: &mut dyn Executor) -> Result<usize, (String, Vec<String>)> {
     match step {
-        PlannedStep::Sysctl { sets } => {
+        PlannedStep::Hostname { name } => {
+            let argv = fb::hostname_set(name);
+            ex.run(&argv).map_err(|e| (e, argv.clone()))?;
+            // Persist for future boots. UNVERIFIED(L2): sysrc(8).
+            let argv = fb::sysrc_set("hostname", name);
+            ex.run(&argv).map_err(|e| (e, argv.clone()))?;
+            Ok(1)
+        }
+        PlannedStep::Sysctl { sets, conf_path } => {
             for (k, v) in sets {
                 let argv = fb::sysctl_set(k, v);
                 ex.run(&argv).map_err(|e| (e, argv.clone()))?;
             }
+            // Persist so rc.d/sysctl re-applies them at boot (sysctl.conf(5)).
+            // Review finding M12: these were runtime-only before.
+            let current = std::fs::read_to_string(conf_path).unwrap_or_default();
+            let mut desired = BTreeMap::new();
+            for (k, v) in sets {
+                desired.insert(k.clone(), v.clone());
+            }
+            let (merged, _) = merge_loader_conf(&current, &desired);
+            ex.write_file(conf_path, &merged)
+                .map_err(|e| (e, vec!["(fs: write sysctl.conf)".into()]))?;
             Ok(sets.len())
         }
         PlannedStep::Packages { install, remove } => {
@@ -410,7 +467,16 @@ fn run_step(step: &PlannedStep, ex: &mut dyn Executor) -> Result<usize, (String,
                 ex.run(&argv).map_err(|e| (e, argv.clone()))?;
             }
             if !remove.is_empty() {
-                let argv = fb::pkg_remove(remove);
+                // Dry-run list first so the operator sees exactly what pkg
+                // plans to remove; then the -f form that never cascades to
+                // dependents (review finding M15, pkg-delete(8) verified).
+                let dry = fb::pkg_remove_dryrun(remove);
+                if let Ok(out) = ex.run(&dry) {
+                    for line in out.lines() {
+                        println!("  pkg remove plan: {line}");
+                    }
+                }
+                let argv = fb::pkg_remove_force(remove);
                 ex.run(&argv).map_err(|e| (e, argv.clone()))?;
             }
             Ok(install.len() + remove.len())
@@ -427,20 +493,12 @@ fn run_step(step: &PlannedStep, ex: &mut dyn Executor) -> Result<usize, (String,
             Ok(creates.len() + sets.len())
         }
         PlannedStep::Firewall { rules, pf_file } => {
-            write_pf_rules(pf_file, rules).map_err(|e| (e, vec!["(fs: write pf rules)".into()]))?;
-            let argv = fb::pfctl_load(pf_file);
-            ex.run(&argv).map_err(|e| (e, argv.clone()))?;
+            apply_pf_rules(pf_file, rules, ex)?;
             Ok(1)
         }
         PlannedStep::Loader { merged, path } => {
-            if let Some(parent) = Path::new(path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| (format!("creating {}: {e}", parent.display()), vec!["(fs: mkdir loader)".into()]))?;
-                }
-            }
-            std::fs::write(path, merged)
-                .map_err(|e| (format!("writing {path}: {e}"), vec!["(fs: write loader.conf)".into()]))?;
+            ex.write_file(path, merged)
+                .map_err(|e| (e, vec!["(fs: write loader.conf)".into()]))?;
             Ok(1)
         }
         PlannedStep::DomainsStub { names } => {
@@ -457,6 +515,65 @@ fn run_step(step: &PlannedStep, ex: &mut dyn Executor) -> Result<usize, (String,
             Ok(0)
         }
     }
+}
+
+/// Firewall apply, in fail-safe order (review findings M14 + H6 + M12):
+///   1. write the new rules to a .next file (through the executor);
+///   2. syntax-check the .next file with `pfctl -n -f`;
+///   3. only then: back up the current file, atomically `mv` .next into
+///      place, load with `pfctl -f`;
+///   4. wire boot loading via sysrc (pf_enable=YES, pf_rules=<file>) so the
+///      managed rules are actually in force after a reboot.
+fn apply_pf_rules(pf_file: &str, rules: &[String], ex: &mut dyn Executor) -> Result<(), (String, Vec<String>)> {
+    let next_file = format!("{pf_file}.next");
+    let bak_file = format!("{pf_file}.bak");
+    let text = fb::canonical_rules_file_text(rules);
+
+    ex.write_file(&next_file, &text)
+        .map_err(|e| (e, vec![format!("(fs: write {next_file})")]))?;
+
+    let argv = fb::pfctl_check(&next_file);
+    if let Err(e) = ex.run(&argv) {
+        // Best-effort cleanup of the rejected candidate; the live rules file
+        // was never touched.
+        let rm = vec!["rm".into(), "-f".into(), next_file.clone()];
+        let _ = ex.run(&rm);
+        return Err((
+            format!("pfctl rejected the new ruleset: {e} — live rules unchanged"),
+            argv.clone(),
+        ));
+    }
+
+    // Back up the currently-applied rules if we own a copy.
+    if Path::new(pf_file).exists() {
+        let argv = vec![
+            "cp".to_string(),
+            "-f".to_string(),
+            pf_file.to_string(),
+            bak_file.clone(),
+        ];
+        ex.run(&argv)
+            .map_err(|e| (e, argv.clone()))?;
+    }
+
+    let argv = vec![
+        "mv".to_string(),
+        "-f".to_string(),
+        next_file,
+        pf_file.to_string(),
+    ];
+    ex.run(&argv).map_err(|e| (e, argv.clone()))?;
+
+    let argv = fb::pfctl_load(pf_file);
+    ex.run(&argv).map_err(|e| (e, argv.clone()))?;
+
+    // Boot wiring (review finding M12: rules were never loaded at boot).
+    // UNVERIFIED(L2): sysrc(8); rc.conf knobs pf_enable/pf_rules per pf(4)/rc.conf(5).
+    for (k, v) in [("pf_enable", "YES"), ("pf_rules", pf_file)] {
+        let argv = fb::sysrc_set(k, v);
+        ex.run(&argv).map_err(|e| (e, argv.clone()))?;
+    }
+    Ok(())
 }
 
 /// Execute the plan. Takes the two safety nets FIRST; any later failure
